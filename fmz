@@ -1824,6 +1824,7 @@ conf_init() {
     bind alt-up     "$cmd_pv_up"       'Scroll preview up'
     bind alt-down   "$cmd_pv_down"     'Scroll preview down'
     bind f5         "$cmd_refresh"     'Refresh'
+    bind f10        fun  menu
     bind alt-x      fun  menu
     bind ctrl-n     funq new
     bind ctrl-c     fun  copy
