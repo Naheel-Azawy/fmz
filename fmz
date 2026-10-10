@@ -317,17 +317,32 @@ trash_list() {
                     }
                 }
                 close($0)
-                print date, name, "@", trash
+                # The trash path is absolute and a file name cannot contain
+                # "/", so the first "/" in the line marks the trash path.
+                print date " " name " " trash
             }'
-    done | sort --reverse | column -s '@' -o '@:' -t
+    done | sort --reverse | awk '
+        {
+            i = index($0, "/")
+            left[NR] = substr($0, 1, i - 2)
+            right[NR] = substr($0, i)
+            if (length(left[NR]) > w) w = length(left[NR])
+        }
+        END {
+            for (j = 1; j <= NR; j++)
+                printf("%-" w "s @: %s\n", left[j], right[j])
+        }'
 }
 
+# Line format: "<date> <name><padding> @: <trash>", where <trash> is absolute.
+# "[^/]*" cannot cross a "/", so it stops at the separator preceding the
+# trash path, even when <name> itself contains "@" or "@: ".
 trash_line_to_trash() {
-    echo "$1" | sed -rn 's/.+@: (.+)/\1/p'
+    printf '%s\n' "$1" | sed -n 's|^[^/]* @: \(/.*\)$|\1|p'
 }
 
 trash_line_to_name() {
-    echo "$1" | sed -rn 's/.+:[0-9]{2} (.+) +@: (.+)/\1/; s/[[:space:]]*$//p'
+    printf '%s\n' "$1" | sed -n 's|^[^ ]* \([^/]*[^ /]\) *@: /.*$|\1|p'
 }
 
 trash_restore() {
@@ -335,11 +350,11 @@ trash_restore() {
     trash=$(trash_line_to_trash "$1")
     info="$trash/info/${n}.trashinfo"
     file="$trash/files/${n}"
-    [ -n "$n" ] || [ -n "$trash" ] || {
+    [ -n "$n" ] && [ -n "$trash" ] || {
         err "Invalid trash file '$1'"
         return 1
     }
-    [ -e "$file" ] || {
+    [ -e "$file" ] || [ -L "$file" ] || {
         err "Trash file not found '$file'"
         return 1
     }
@@ -366,7 +381,7 @@ trash_delete() {
     trash=$(trash_line_to_trash "$1")
     info="$trash/info/${n}.trashinfo"
     file="$trash/files/${n}"
-    [ -n "$n" ] || [ -n "$trash" ] || {
+    [ -n "$n" ] && [ -n "$trash" ] || {
         err "Invalid trash file '$1'"
         return 1
     }
