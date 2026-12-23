@@ -18,7 +18,10 @@
 # ==== constants ====
 
 NAME='fmz'
-MENU='fzf'
+# the menu frontend: fzf (in the terminal) or ntrm (graphical). Inside an ntrm
+# terminal ntrm is used, anywhere else fzf. Choose with --menu NAME or the
+# FMZ_MENU environment variable
+MENU="${FMZ_MENU:-}"
 FZF_MIN_VERSION=38000
 fzf_version=
 
@@ -61,6 +64,15 @@ LAST_FILE="$TMP_DIR/last-"
 PENDING_FILE="$TMP_DIR/pnd"
 EMPTY='/EMPTY/'
 
+# ntrm backend (see "ntrm backend" below)
+LOG_TXT="$TMP_DIR/log"          # what the commands print, shown in a box
+JOB_DIR="$TMP_DIR/jobs"         # one folder per background job
+JOBEV_FILE="$TMP_DIR/jobev"     # the cursor and marks when a job ended
+LOG_SHOWN=                      # the box with the output is open
+TAB=$(printf '\t')
+NL='
+'
+
 # for fzf preview
 PV_SHELL=bash
 
@@ -77,7 +89,7 @@ RECENT='←REC'
 CD=
 W= ; H=
 PV_W= ; PV_H= ; PV_X= ; PV_Y= ;
-PV_WIN= ; USE_STPV=
+PV_WIN= ; USE_STPV= ; USE_STPVIMG=
 selection=
 
 # ==== config ====
@@ -85,9 +97,17 @@ selection=
 quick_goto=
 show_up=1
 bindings=""
+main_bindings=""
 bindings_help=""
 bookmarks="$HOME"
 funs=""
+
+# ntrm only
+ntrm_bin="${FMZ_NTRM:-ntrm}"    # the ntrm program to run
+ntrm_layout=                 # first layout: grid, list or table. ctrl-1/2/3 switch
+ntrm_dims=                   # window size, like 1100x700 (not used inside ntrm)
+ntrm_window=                 # set to 1 for a window even inside an ntrm terminal
+ntrm_opts=                   # more options of ntrm, like --transparent
 
 # ==== config helpers ====
 
@@ -103,14 +123,12 @@ is_invalid_file() {
 }
 
 run_fun() {
-    case "$MENU" in
-        fzf)
-            fx=$(while read -r f; do
-                     is_invalid_file "$f" && continue
-                     realpath -s -- "$f"
-                 done < "$2")
-            f=$(echo "$fx" | head -n1) ;;
-    esac
+    # $2 holds the selected items, one per line (both menus write it)
+    fx=$(while read -r f; do
+             is_invalid_file "$f" && continue
+             realpath -s -- "$f"
+         done < "$2")
+    f=$(echo "$fx" | head -n1)
     id=$ID
     FMZ_SHELL=$ID
     export FMZ_SHELL id fx f
@@ -154,6 +172,8 @@ bind() {
                 fzf)
                     cmd="execute(cp {+f} $TMP_FILE)"
                     cmd="$cmd+"$(force_res_bind "'\$ run_fun $fun $TMP_FILE'") ;;
+                ntrm)
+                    cmd="fun:$fun" ;;
             esac ;;
         *)
             fun='nop'
@@ -164,6 +184,10 @@ bind() {
         fzf)
             [ -n "$bindings" ] && bindings="$bindings,"
             bindings="$bindings$key:$cmd" ;;
+        ntrm)
+            # one "key<TAB>action" per line, see menu_ntrm
+            main_bindings="$main_bindings$key$TAB$cmd
+" ;;
     esac
     bindings_help="$bindings_help$key $fun $doc
 "
@@ -175,7 +199,7 @@ bookmark() {
     }
 }
 
-show_help() {
+help_text() {
     {
         echo 'Keyboard bindings'
         echo '================='
@@ -193,7 +217,16 @@ show_help() {
             [ "$fun" ] || continue
             printf '%-20s: %s\n' "$fun" "$doc"
         done
-    } | less --clear-screen
+    }
+}
+
+show_help() {
+    case "$MENU" in
+        fzf)
+            help_text | less --clear-screen ;;
+        ntrm)
+            nt_dialog help title="Help" text="$(help_text)" ok=Close cancel= mono=on wide=on ;;
+    esac
 }
 
 # ==== utils ====
@@ -260,8 +293,80 @@ human() {
 }
 
 wait_user() {
-    echo 'Press enter to continue...'
-    read -r _
+    case "$MENU" in
+        fzf)
+            echo 'Press enter to continue...'
+            read -r _ ;;
+        ntrm)
+            # the box with the output is open: until it is closed
+            while [ -n "$LOG_SHOWN" ] && nt_event <&4; do
+                case "$ev" in
+                    answer) [ "$ev_id" = log ] && LOG_SHOWN= ;;
+                    cancel) job_cancel "$ev_id" ;;
+                    closed) LOG_SHOWN= ;;
+                esac
+            done
+            LOG_SHOWN= ;;
+    esac
+}
+
+# yesno QUESTION [DETAILS]
+yesno() {
+    case "$MENU" in
+        fzf)
+            ask "$1 [y/N]"
+            read -r _yn
+            [ "$_yn" = y ] ;;
+        ntrm)
+            nt_dialog yesno title="$1" text="$2" ok=Yes
+            [ "$dlg_key" = ok ] ;;
+    esac
+}
+
+# tty_path: the terminal's own device (/dev/pts/3), not /dev/tty. Programs ask
+# for the name of their output and may pass it on: emacsclient hands it to its
+# daemon, for which /dev/tty is some other terminal, or none
+tty_path() {
+    _tp=$(ps -o tty= -p $$ 2>/dev/null | tr -d ' ')
+    if [ -n "$_tp" ] && [ -c "/dev/$_tp" ]; then
+        printf '%s' "/dev/$_tp"
+    elif _tp=$(tty <&2 2>/dev/null) && [ -c "$_tp" ]; then
+        printf '%s' "$_tp"
+    else
+        printf '/dev/tty'
+    fi
+}
+
+# term_run CMD [ARGS...]: a program that needs a terminal
+term_run() {
+    case "$MENU" in
+        fzf)
+            reset_terminal
+            "$@" ;;
+        ntrm)
+            if [ -n "$ntrm_inline" ]; then
+                # we are in a terminal: step aside and use it
+                nt_send window pos=off
+                _tn=$(tty_path)
+                "$@" < "$_tn" > "$_tn" 2>&1
+                _tr=$?
+                nt_send window pos=cursor
+                return "$_tr"
+            elif [ -n "$TERMINAL" ]; then
+                "$TERMINAL" -e "$@"
+            else
+                "$ntrm_bin" term -e "$@"
+            fi ;;
+    esac
+}
+
+# window_open CMD [ARGS...]: an opener, when we have a window of our own. It
+# gets a terminal that is shown only if the program needs one (emacs -nw does,
+# a graphical viewer does not), and we do not wait for it. 3 and 4 are our
+# line to ntrm; -m keeps what the opener starts from dying with the shell
+window_open() {
+    "$ntrm_bin" term --lazy -e sh -mc '"$@"; exit $?' sh "$@" \
+        < /dev/null > /dev/null 2>&1 3>&- 4<&- &
 }
 
 # ==== trash ====
@@ -303,7 +408,7 @@ trash_find_for() {
 
 trash_list() {
     trashes_list | while read -r trash; do
-        find "$trash/info" -type f -name '*.trashinfo' |
+        find "$trash/info" -type f -name '*.trashinfo' ! -name "*$NL*" |
             awk -v trash="$trash" '{
                 name = $0 # no path no ext
                 sub(".*/", "", name)
@@ -334,6 +439,22 @@ trash_list() {
         }'
 }
 
+# where the trashed thing of info file $2 in trash $1 may go back to. A trash
+# at the top of a mounted disk is written by whoever had the disk: it may only
+# put things back on that disk.
+trash_origin() {
+    _to=$(sed -n 's/^Path=//p' -- "$2" | head -n1)
+    [ -n "$_to" ] || return 1
+    if [ "$1" != "$TRASH_MAIN" ]; then
+        _top=${1%/*}
+        case "$_to" in /*) ;; *) _to="$_top/$_to" ;; esac
+        _rtop=$(realpath -m -- "${_top:-/}")
+        _rdir=$(realpath -m -- "$(dirname -- "$_to")")
+        case "$_rdir/" in "${_rtop%/}/"*) ;; *) return 1 ;; esac
+    fi
+    printf '%s\n' "$_to"
+}
+
 # Line format: "<date> <name><padding> @: <trash>", where <trash> is absolute.
 # "[^/]*" cannot cross a "/", so it stops at the separator preceding the
 # trash path, even when <name> itself contains "@" or "@: ".
@@ -358,11 +479,15 @@ trash_restore() {
         err "Trash file not found '$file'"
         return 1
     }
-    p=$(sed -rn 's/Path=(.+)/\1/p' -- "$info")
+    p=$(trash_origin "$trash" "$info") || {
+        err "Not restoring '$file': its original path is missing or outside its disk"
+        return 1
+    }
 
     # check if exists
-    n=$(basename "$p")
-    d=$(dirname "$p")
+    n=$(basename -- "$p")
+    d=$(dirname -- "$p")
+    n_new=
     num=2
     while [ -e "$p" ]; do
         n_new=$(echo "$n" | sed -rn "s/(.+)\.(.+)/\1.$num.\2/p")
@@ -407,6 +532,7 @@ trash_move() {
     file="$trash/files/${n}"
 
     # check if exists
+    n_new=
     num=2
     while [ -e "$file" ] || [ -L "$file" ]; do
         n_new=$(echo "$n" | sed -rn "s/(.+)\.(.+)/\1.$num.\2/p")
@@ -422,6 +548,9 @@ trash_move() {
         echo "Path=$p"
         echo "DeletionDate=$d"
     } > "$info"
+    # a job that may be undone keeps what it trashed
+    [ -n "$JOB_TRASHED" ] && [ -e "$info" ] &&
+        printf '%s\t%s\t%s\n' "$file" "$info" "$p" >> "$JOB_TRASHED"
 }
 
 trash_du() {
@@ -468,8 +597,153 @@ trash_preview() {
     cat -- "$info"
 }
 
+# ---- the trash, as a folder ----
+
+# one line per trashed thing: path in the trash, name, folder it came from, date
+trash_items() {
+    trashes_list | while IFS= read -r _tt; do
+        [ -d "$_tt/info" ] || continue
+        # a line break or tab in a name would read as another entry or column
+        find "$_tt/info" -maxdepth 1 -type f -name '*.trashinfo' \
+             ! -name "*$NL*" ! -name "*$TAB*" -print0 2>/dev/null |
+            xargs -0 -r awk -v trash="$_tt" -v tab="$TAB" '
+                function flush() {
+                    if (nm == "") return
+                    gsub(tab, " ", op)
+                    od = op; sub("/[^/]*$", "", od)
+                    bn = op; sub(".*/", "", bn)
+                    if (bn == "") bn = nm
+                    gsub("T", " ", dt)
+                    printf "%s/files/%s%s%s%s%s%s%s\n", trash, nm, tab, bn, tab, od, tab, dt
+                }
+                FNR == 1 { flush(); nm = FILENAME; sub(".*/", "", nm); sub(/\.trashinfo$/, "", nm); op = ""; dt = "" }
+                /^Path=/ { op = substr($0, 6) }
+                /^DeletionDate=/ { dt = substr($0, 14) }
+                END { flush() }'
+    done | sort -t "$TAB" -k4 -r
+}
+
+# the "line" the older trash functions work with, for a path in the trash
+trash_path_line() {
+    printf '0 %s @: %s' "${1##*/}" "${1%/files/*}"
+}
+
+trash_status() {
+    :
+}
+
+# the selected items of the trash view ($fx, see run_fun)
+trash_restore_sel() {
+    _tn=0
+    while IFS= read -r _tp; do
+        [ -n "$_tp" ] || continue
+        trash_restore "$(trash_path_line "$_tp")" >/dev/null 2>&1 && _tn=$((_tn + 1))
+    done <<EOF
+$fx
+EOF
+    notify "Restored $_tn item$([ "$_tn" = 1 ] || echo s)"
+}
+
+# Enter or a double click: asks first
+trash_restore_ask() {
+    [ -n "$fx" ] || return 0
+    _tc=$(printf '%s\n' "$fx" | wc -l)
+    if [ "$_tc" = 1 ]; then
+        _tt="Restore \"$(basename -- "$f")\"?"
+    else
+        _tt="Restore $_tc items?"
+    fi
+    nt_dialog trest title="$_tt" text="They go back to the folder they were deleted from." ok="Restore"
+    [ "$dlg_key" = ok ] && trash_restore_sel
+}
+
+trash_delete_sel() {
+    [ -n "$fx" ] || return 0
+    _tc=$(printf '%s\n' "$fx" | wc -l)
+    nt_dialog tdel title="Delete $_tc item$([ "$_tc" = 1 ] || echo s) permanently?" \
+              text="They cannot be restored." ok="Delete" danger=on
+    [ "$dlg_key" = ok ] || return 0
+    printf '%s\n' "$fx" | job_start trashdel "$(job_title trashdel "$_tc" "$f")" "$PWD" ""
+}
+
+trash_empty_ask() {
+    nt_dialog tempty title="Empty the trash?" text="All items will be deleted permanently." \
+              ok="Empty Trash" danger=on
+    if [ "$dlg_key" = ok ]; then
+        job_start emptytrash "Emptying the Trash" "$PWD" "" < /dev/null
+    fi
+}
+
+trash_menus() {
+    {
+        _e fun.trash_restore_sel 'Restore'
+        _e fun.trash_delete_sel  'Delete permanently...' 'key=Delete'
+        echo -
+        _e fun.stat_op 'Properties' 'when=one'
+        echo -
+        view_items
+    } | nt_block 'menu trash' >&3
+    {
+        _e emptytrash 'Empty Trash...'
+        echo -
+        _e sa 'Select all' 'do=select-all key=Ctrl+A'
+        echo -
+        view_items
+    } | nt_block 'menu trash-empty' >&3
+    printf ':: tool tool.trash-empty icon=user-trash-symbolic side=end tip="Empty the Trash"\n' >&3
+}
+
+trash_view() {
+    trash_menus
+    _in_trash=1
+    _nt_menu=trash
+    while :; do
+        _tv=$(trash_items | menu_ntrm                               \
+                  --multi --nt-icons --nt-thumbs                    \
+                  --nt-delim tab --nt-display 2 --nt-value 1        \
+                  --nt-columns 'Name:2:text "Original location:3:text:220" Deleted:4:text:160 Size:@size:num:90' \
+                  --nt-chrome --nt-path 'user-trash-symbolic|Trash' \
+                  --nt-side-active Trash                            \
+                  --nt-watch "$TRASH_MAIN/files"                    \
+                  --preview-window "$PV_WIN"                        \
+                  --preview "$(pv_argv trash_preview_path)"         \
+                  --nt-bind "enter${TAB}fun:trash_restore_ask"      \
+                  --nt-bind "del${TAB}fun:trash_delete_sel"         \
+                  --nt-bind "f5${TAB}lit:."                         \
+                  --nt-bind "ctrl-1${TAB}layout-grid"               \
+                  --nt-bind "ctrl-2${TAB}layout-list"               \
+                  --nt-bind "ctrl-3${TAB}layout-table"              \
+                  --nt-empty "Trash is empty" user-trash-symbolic   \
+                  --nt-bind "esc${TAB}abort"                        \
+                  --nt-bind "alt-left${TAB}abort"                   \
+                  --nt-bind "alt-up${TAB}abort"                     \
+                  --print-query | tail -n1)
+        case "$_tv" in
+            '') break ;;
+            '.') ;;
+            '$ run_fun '*) eval "${_tv#\$ }" ;;
+            '$ job_refresh') job_refresh ;;
+            '$ win_event_file')
+                _te=$(cat "$TMP_DIR/event" 2>/dev/null)
+                case "$_te" in
+                    tool:trash-empty|menu:emptytrash) trash_empty_ask ;;
+                    toast:*) win_event "$_te" ;;
+                    side:Trash|path:Trash|tool:fwd) ;;
+                    *) win_event "$_te"; break ;;
+                esac ;;
+            ./*|/*)
+                # an item: double click
+                fx=$(realpath -s -- "$_tv") f=$fx
+                trash_restore_ask ;;
+        esac
+    done
+    _in_trash=
+    _nt_menu=
+    printf ':: tool tool.trash-empty remove\n' >&3
+}
+
 trash_menu() {
-    if [ "$USE_STPV" ]; then
+    if [ "$USE_STPVIMG" ]; then
         stpvimg --clear "$id"
     fi
 
@@ -659,20 +933,29 @@ archive_umountall() {
     done
 }
 
+# the command that extracts archive $1, nothing if it is not one
+archive_cmd() {
+    case "$1" in
+        *.tar.bz|*.tar.bz2|*.tbz|*.tbz2) echo 'tar xjvf'           ;;
+        *.tar.gz|*.tgz)                  echo 'tar xzvf'           ;;
+        *.tar.xz|*.txz)                  echo 'tar xJvf'           ;;
+        *.tar.zst)                       echo 'tar -I unzstd -xvf' ;;
+        *.tar)                           echo 'tar xf'             ;;
+        *.zip|*.jar|*.apk|*.ftf)         echo 'unzip'              ;;
+        *.7z|*.rar|*.iso)                echo '7z x'               ;;
+    esac
+}
+
 archive_extract() {
+    if [ "$MENU" = ntrm ]; then
+        _ax=$(printf '%s\n' "$fx" | grep -c .)
+        printf '%s\n' "$fx" | job_start extract "$(job_title extract "$_ax" "$f")" "$PWD" ""
+        return 0
+    fi
     echo "$fx" | while read -r file; do
         s='' && [ ! -w . ] && s='sudo'
 
-        case "$file" in
-            *.tar.bz|*.tar.bz2|*.tbz|*.tbz2) x_cmd='tar xjvf'           ;;
-            *.tar.gz|*.tgz)                  x_cmd='tar xzvf'           ;;
-            *.tar.xz|*.txz)                  x_cmd='tar xJvf'           ;;
-            *.tar.zst)                       x_cmd='tar -I unzstd -xvf' ;;
-            *.tar)                           x_cmd='tar xf'             ;;
-            *.zip|*.jar|*.apk|*.ftf)         x_cmd='unzip'              ;;
-            *.7z|*.rar|*.iso)                x_cmd='7z x'               ;;
-            *)                               x_cmd=                     ;;
-        esac
+        x_cmd=$(archive_cmd "$file")
 
         if [ -z "$x_cmd" ]; then
             echo "Error: unknown archive format"
@@ -710,6 +993,556 @@ mk7z() {
     n="$1"
     shift
     run $s 7z a "$n".7z "$@"
+}
+
+# ==== background jobs (ntrm) ====
+#
+# Copy, move, delete, trash, extract and compress run as a job: a process of
+# its own (fmz --eval job_main ID) that reports to the window on the aux fifo
+# of ntrm, so the window stays usable. Its files are in $JOB_DIR/ID:
+#   kind label dest policy extra   what to do, set before it starts
+#   items                          the paths to work on, one per line
+#   dirs                           the folders it changes (to refresh the list)
+#   pid cur curmode cursrc         for cancelling: the item in work
+#   trashed                        what went to the trash (for Undo)
+#   err status cancelled           how it ended
+
+job_msg() {
+    # read-write open: does not block when ntrm is gone; nothing if the
+    # session was cleaned up
+    [ -p "$FMZ_JOB_AUX" ] || return 0
+    printf '%s\n' "$1" 1<> "$FMZ_JOB_AUX" 2>/dev/null
+}
+
+job_next_id() {
+    _jn=$(cat "$JOB_DIR/seq" 2>/dev/null)
+    _jn=$((${_jn:-0} + 1))
+    echo "$_jn" > "$JOB_DIR/seq"
+    echo "j$_jn"
+}
+
+# the title of a job: KIND, how many items, the first one
+job_title() {
+    _jt_n=$2
+    _jt_name=$(basename -- "$3")
+    if [ "$_jt_n" = 1 ]; then _jt_what="'$_jt_name'"; else _jt_what="$_jt_n items"; fi
+    case "$1" in
+        copy)     echo "Copying $_jt_what" ;;
+        move)     echo "Moving $_jt_what" ;;
+        trash)    echo "Moving $_jt_what to the Trash" ;;
+        delete)   echo "Deleting $_jt_what" ;;
+        trashdel) echo "Deleting $_jt_what from the Trash" ;;
+        extract)  echo "Extracting $_jt_what" ;;
+        archive)  echo "Compressing $_jt_what" ;;
+    esac
+}
+
+# job_start KIND TITLE DEST POLICY [EXTRA]: the paths on stdin
+job_start() {
+    _jid=$(job_next_id)
+    _jd="$JOB_DIR/$_jid"
+    mkdir -p "$_jd"
+    cat > "$_jd/items"
+    printf '%s' "$1" > "$_jd/kind"
+    printf '%s' "$2" > "$_jd/title"
+    printf '%s' "$3" > "$_jd/dest"
+    printf '%s' "$4" > "$_jd/policy"
+    printf '%s' "$5" > "$_jd/extra"
+    {
+        printf '%s\n' "$3"
+        while IFS= read -r _jp; do
+            [ -n "$_jp" ] && dirname -- "$_jp"
+        done < "$_jd/items"
+    } | sort -u > "$_jd/dirs"
+    job_msg "$(nt_fmt progress "$_jid" text="$2" value=-1 cancel=on)"
+    if exists setsid; then
+        setsid "$SELF" --eval job_main "$_jid" < /dev/null > /dev/null 2>&1 &
+    else
+        "$SELF" --eval job_main "$_jid" < /dev/null > /dev/null 2>&1 &
+    fi
+}
+
+# ---- in the job's process
+
+job_prog() {
+    job_msg "$(nt_fmt progress "$jid" text="$jtitle" detail="$1" value="$2" cancel=on)"
+}
+
+job_frac() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        if (b <= 0) { print -1; exit }
+        v = a / b; if (v > 1) v = 1; if (v < 0) v = 0
+        printf "%.3f\n", v
+    }'
+}
+
+job_size() {
+    du -sb --apparent-size -- "$1" 2>/dev/null | cut -f1
+}
+
+job_err() {
+    printf '%s\n' "$1" >> "$jd/err"
+    jfail=$((jfail + 1))
+}
+
+# waits for the child $jpid, reporting. With $1 (a path being written) the
+# progress is bytes written; else the share of items done ($jpulse, or the
+# bar pulses)
+job_wait() {
+    while kill -0 "$jpid" 2>/dev/null; do
+        sleep 0.3
+        if [ -n "$1" ] && [ "${jtotal:-0}" -gt 0 ]; then
+            _jsz=$(job_size "$1")
+            job_prog "$jtext" "$(job_frac $((jdone_b + ${_jsz:-0})) "$jtotal")"
+        else
+            job_prog "$jtext" "${jpulse:--1}"
+        fi
+    done
+    wait "$jpid"
+    _jrc=$?
+    jpid=
+    return "$_jrc"
+}
+
+# a free name: DIR NAME [dir]
+job_unique() {
+    _ud=$1; _un=$2
+    _ub=$_un; _ue=
+    if [ -z "$3" ]; then
+        case "$_un" in
+            *.tar.*) _ub=${_un%%.tar.*}; _ue=.tar.${_un#*.tar.} ;;
+            ?*.*)    _ub=${_un%.*};      _ue=.${_un##*.} ;;
+        esac
+    fi
+    _uk=2
+    while :; do
+        _uc="$_ud/$_ub ($_uk)$_ue"
+        [ -e "$_uc" ] || [ -L "$_uc" ] || break
+        _uk=$((_uk + 1))
+    done
+    printf '%s' "$_uc"
+}
+
+# copy over an existing target: folders merge, files are replaced
+job_cp_replace() {
+    if [ -d "$1" ] && [ ! -L "$1" ] && [ -d "$2" ] && [ ! -L "$2" ]; then
+        cp -a -- "$1/." "$2/"
+    else
+        rm -rf -- "$2"
+        cp -a -- "$1" "$2"
+    fi
+}
+
+job_transfer() {
+    jtotal=$(xargs -d '\n' du -sb --apparent-size -- < "$jd/items" 2>/dev/null |
+                 awk '{ s += $1 } END { print s + 0 }')
+    jdone_b=0
+    _ti=0
+    while IFS= read -r src; do
+        [ -n "$src" ] || continue
+        _ti=$((_ti + 1))
+        name=${src##*/}
+        [ -n "$name" ] || continue
+        if [ ! -e "$src" ] && [ ! -L "$src" ]; then
+            job_err "No such file or folder: $name"
+            continue
+        fi
+        _tsz=$(job_size "$src")
+        target="$jdest/$name"
+        mode=new
+        if [ -e "$target" ] || [ -L "$target" ]; then
+            pol=$jpolicy
+            [ "$src" -ef "$target" ] && pol=both
+            case "$pol" in
+                skip)
+                    jtotal=$((jtotal - ${_tsz:-0}))
+                    continue ;;
+                both)
+                    _td=
+                    [ -d "$src" ] && _td=1
+                    target=$(job_unique "$jdest" "$name" "$_td") ;;
+                *)
+                    mode=merge ;;
+            esac
+        fi
+        printf '%s' "$target" > "$jd/cur"
+        printf '%s' "$mode"   > "$jd/curmode"
+        printf '%s' "$src"    > "$jd/cursrc"
+        jtext=$name
+        jpulse=$(job_frac $((_ti - 1)) "$jn")
+        job_prog "$jtext" "$(job_frac "$jdone_b" "$jtotal")"
+        case "$jkind:$mode" in
+            copy:new)   cp -a -- "$src" "$target" 2>> "$jd/err" & ;;
+            move:new)   mv -- "$src" "$target" 2>> "$jd/err" & ;;
+            copy:merge) job_cp_replace "$src" "$target" 2>> "$jd/err" & ;;
+            move:merge) { job_cp_replace "$src" "$target" && rm -rf -- "$src"; } 2>> "$jd/err" & ;;
+        esac
+        jpid=$!
+        if job_wait "$target"; then
+            :
+        else
+            job_err "Could not ${jkind} '$name'"
+        fi
+        jdone_b=$((jdone_b + ${_tsz:-0}))
+        rm -f "$jd/cur"
+    done < "$jd/items"
+}
+
+job_trash() {
+    _ti=0
+    while IFS= read -r src; do
+        [ -n "$src" ] || continue
+        _ti=$((_ti + 1))
+        jtext=${src##*/}
+        jpulse=$(job_frac $((_ti - 1)) "$jn")
+        job_prog "$jtext" "$jpulse"
+        ( trash_move "$src" ) 2>> "$jd/err" > /dev/null &
+        jpid=$!
+        job_wait || job_err "Could not move '$jtext' to the Trash"
+    done < "$jd/items"
+}
+
+job_delete() {
+    _ti=0
+    while IFS= read -r src; do
+        [ -n "$src" ] || continue
+        _ti=$((_ti + 1))
+        jtext=${src##*/}
+        jpulse=$(job_frac $((_ti - 1)) "$jn")
+        job_prog "$jtext" "$jpulse"
+        rm -rf -- "$src" 2>> "$jd/err" &
+        jpid=$!
+        job_wait || job_err "Could not delete '$jtext'"
+    done < "$jd/items"
+}
+
+job_trashdel() {
+    _ti=0
+    while IFS= read -r src; do
+        [ -n "$src" ] || continue
+        _ti=$((_ti + 1))
+        jtext=${src##*/}
+        jpulse=$(job_frac $((_ti - 1)) "$jn")
+        job_prog "$jtext" "$jpulse"
+        ( trash_delete "$(trash_path_line "$src")" ) 2>> "$jd/err" > /dev/null &
+        jpid=$!
+        job_wait || job_err "Could not delete '$jtext'"
+    done < "$jd/items"
+}
+
+job_extract() {
+    _ti=0
+    while IFS= read -r src; do
+        [ -n "$src" ] || continue
+        _ti=$((_ti + 1))
+        jtext=${src##*/}
+        x_cmd=$(archive_cmd "$src")
+        if [ -z "$x_cmd" ]; then
+            job_err "'$jtext' is not an archive"
+            continue
+        fi
+        out="$src-extracted"
+        mode=new
+        [ -e "$out" ] && mode=merge
+        printf '%s' "$out"  > "$jd/cur"
+        printf '%s' "$mode" > "$jd/curmode"
+        jpulse=-1
+        [ "$jn" -gt 1 ] && jpulse=$(job_frac $((_ti - 1)) "$jn")
+        job_prog "$jtext" "$jpulse"
+        # shellcheck disable=SC2086
+        ( mkdir -p "$out" && cd -- "$out" && $x_cmd "$src" ) > /dev/null 2>> "$jd/err" &
+        jpid=$!
+        job_wait || job_err "Could not extract '$jtext'"
+        rm -f "$jd/cur"
+    done < "$jd/items"
+}
+
+job_archive() {
+    _atype=${jextra%%"$TAB"*}
+    _aname=${jextra#*"$TAB"}
+    case "$_atype" in
+        tar) _aout="$_aname.tar.gz" ;;
+        *)   _aout="$_aname.$_atype" ;;
+    esac
+    mode=new
+    [ -e "$jdest/$_aout" ] && mode=merge
+    printf '%s' "$jdest/$_aout" > "$jd/cur"
+    printf '%s' "$mode" > "$jd/curmode"
+    jtext=$_aout
+    job_prog "$jtext" -1
+    ( xargs -d '\n' "$SELF" --eval "mk$_atype" "$_aname" < "$jd/items" ) > /dev/null 2>> "$jd/err" &
+    jpid=$!
+    job_wait || job_err "Could not create '$_aout'"
+    rm -f "$jd/cur"
+}
+
+job_emptytrash() {
+    jtext=
+    job_prog "" -1
+    ( trash_empty ) > /dev/null 2>> "$jd/err" &
+    jpid=$!
+    job_wait || job_err "Could not empty the Trash"
+}
+
+# what a cancelled job leaves behind: a half written target of its own
+job_partial_cleanup() {
+    [ -f "$jd/cur" ] || return 0
+    _pc=$(cat "$jd/cur")
+    [ "$(cat "$jd/curmode" 2>/dev/null)" = new ] || return 0
+    case "$jkind" in
+        move)
+            # a move is done once the source is gone
+            _ps=$(cat "$jd/cursrc" 2>/dev/null)
+            [ -e "$_ps" ] || [ -L "$_ps" ] || return 0 ;;
+    esac
+    case "$jkind" in
+        copy|move|extract|archive) rm -rf -- "$_pc" ;;
+    esac
+}
+
+job_term() {
+    trap '' TERM INT HUP
+    if [ -n "$jpid" ]; then
+        pkill -TERM -P "$jpid" 2>/dev/null
+        kill -TERM "$jpid" 2>/dev/null
+        wait "$jpid" 2>/dev/null
+    fi
+    job_partial_cleanup
+    : > "$jd/cancelled"
+    echo 143 > "$jd/status"
+    job_msg ":: progress $jid done"
+    job_msg "$(nt_fmt note "$(nt_q "Cancelled: $jtitle")" timeout=4000)"
+    job_msg ":: emit job-done.$jid"
+    exit 143
+}
+
+# the message when a job is over
+job_report() {
+    _rn=$jn
+    if [ "$jn" = 1 ]; then
+        _rw="'$(basename -- "$(head -n1 "$jd/items")")'"
+    else
+        _rw="$jn items"
+    fi
+    if [ "$jfail" -gt 0 ]; then
+        _re=$(grep -v '>>>' "$jd/err" 2>/dev/null | grep . | head -n1)
+        job_msg "$(nt_fmt note "$(nt_q "${_re:-Something went wrong}")" kind=error timeout=8000)"
+        return
+    fi
+    case "$jkind" in
+        copy)       _rt="Copied $_rw" ;;
+        move)       _rt="Moved $_rw" ;;
+        trash)      _rt="Moved $_rw to the Trash" ;;
+        delete)     _rt="Deleted $_rw" ;;
+        trashdel)   _rt="Deleted $_rw" ;;
+        extract)    _rt="Extracted $_rw" ;;
+        archive)    _rt="Created '$_aout'" ;;
+        emptytrash) _rt="Trash emptied" ;;
+    esac
+    if [ "$jkind" = trash ] && [ -s "$jd/trashed" ]; then
+        job_msg "$(nt_fmt note "$(nt_q "$_rt")" id="undo.$jid" action=Undo timeout=10000)"
+    else
+        job_msg "$(nt_fmt note "$(nt_q "$_rt")" timeout=4000)"
+    fi
+}
+
+job_main() {
+    jid=$1
+    jd=$FMZ_JOB_DIR/$jid
+    echo $$ > "$jd/pid"
+    jkind=$(cat "$jd/kind")
+    jtitle=$(cat "$jd/title")
+    jdest=$(cat "$jd/dest")
+    jpolicy=$(cat "$jd/policy")
+    jextra=$(cat "$jd/extra")
+    jpid=
+    jfail=0
+    jn=$(grep -c . "$jd/items")
+    JOB_TRASHED="$jd/trashed"
+    export JOB_TRASHED
+    trap job_term TERM INT HUP
+    cd -- "$jdest" 2> /dev/null || cd /
+    case "$jkind" in
+        copy|move)  job_transfer ;;
+        trash)      job_trash ;;
+        delete)     job_delete ;;
+        trashdel)   job_trashdel ;;
+        extract)    job_extract ;;
+        archive)    job_archive ;;
+        emptytrash) job_emptytrash ;;
+    esac
+    echo "$jfail" > "$jd/status"
+    job_msg ":: progress $jid done"
+    job_report
+    job_msg ":: emit job-done.$jid"
+}
+
+# ---- in fmz, the main process
+
+# Paste: the files of the last copy or cut, into the folder we are in. What
+# is there already is asked about before anything starts.
+job_paste() {
+    _pmode=$1
+    _pdest=${3:-$PWD}
+    _pok=
+    while IFS= read -r _ps; do
+        [ -n "$_ps" ] || continue
+        [ -e "$_ps" ] || [ -L "$_ps" ] || continue
+        case "$_pdest/" in
+            "$_ps"/*) notify "Cannot put a folder into itself"; continue ;;
+        esac
+        [ "$_pmode" = move ] && [ "$(dirname -- "$_ps")" = "$_pdest" ] && continue
+        _pok="$_pok$_ps
+"
+    done <<EOF
+$2
+EOF
+    [ -n "$_pok" ] || return 0
+
+    _pconf=
+    while IFS= read -r _ps; do
+        [ -n "$_ps" ] || continue
+        _pt="$_pdest/${_ps##*/}"
+        [ -e "$_pt" ] || [ -L "$_pt" ] || continue
+        [ "$_ps" -ef "$_pt" ] && continue
+        _pconf="$_pconf${_ps##*/}
+"
+    done <<EOF
+$_pok
+EOF
+    _ppol=replace
+    if [ -n "$_pconf" ]; then
+        _pc=$(printf '%s' "$_pconf" | grep -c .)
+        if [ "$_pc" = 1 ]; then
+            _ptitle="\"$(printf '%s' "$_pconf" | head -n1)\" already exists"
+            _ptext="Replace it, keep both files, or skip it?"
+        else
+            _ptitle="$_pc items already exist"
+            _ptext="$(printf '%s' "$_pconf" | head -n 8)"
+            [ "$_pc" -gt 8 ] && _ptext="$_ptext
+..."
+            _ptext="$_ptext
+
+Replace them, keep both, or skip them?"
+        fi
+        nt_dialog conflict title="$_ptitle" text="$_ptext" buttons="Keep both|Replace|Skip"
+        case "$dlg_key" in
+            b1) _ppol=both ;;
+            b2) _ppol=replace ;;
+            b3) _ppol=skip ;;
+            *)  return 0 ;;
+        esac
+    fi
+
+    _pn=$(printf '%s' "$_pok" | grep -c .)
+    _pfirst=$(printf '%s' "$_pok" | head -n1)
+    printf '%s' "$_pok" | job_start "$_pmode" "$(job_title "$_pmode" "$_pn" "$_pfirst")" "$_pdest" "$_ppol"
+    [ "$_pmode" = move ] && rm -f "$OP_FILE"
+}
+
+# drop_files MODE FILE: files dropped; the first line of FILE is the target (a
+# folder, Trash, or nothing for the folder shown), then the paths
+drop_files() {
+    _dmode=$1
+    _dtarget=$(head -n1 "$2")
+    _dlist=$(sed 1d "$2")
+    [ -n "$_dlist" ] || return 0
+    [ -n "$_dtarget" ] || _dtarget=$PWD
+    case "$_dtarget" in
+        Trash)
+            _dn=$(printf '%s\n' "$_dlist" | grep -c .)
+            printf '%s\n' "$_dlist" | job_start trash "$(job_title trash "$_dn" "$(printf '%s\n' "$_dlist" | head -n1)")" "$PWD" ""
+            return 0 ;;
+    esac
+    if [ ! -d "$_dtarget" ]; then
+        notify "Cannot drop files there"
+        return 0
+    fi
+    # onto itself, or into the folder a file is in already: nothing to do
+    _dt=$(realpath -- "$_dtarget")
+    _dlist=$(printf '%s\n' "$_dlist" | while IFS= read -r _df; do
+                 [ "$(realpath -s -- "$_df")" = "$_dt" ] && continue
+                 [ "$(realpath -- "$(dirname -- "$_df")")" = "$_dt" ] && continue
+                 printf '%s\n' "$_df"
+             done)
+    [ -n "$_dlist" ] || return 0
+    job_paste "$_dmode" "$_dlist" "$_dtarget"
+}
+
+# the user pressed the cancel button
+job_cancel() {
+    _jpid=$(cat "$JOB_DIR/$1/pid" 2>/dev/null)
+    [ -n "$_jpid" ] && kill -TERM "$_jpid" 2>/dev/null
+}
+
+job_any_running() {
+    for _jx in "$JOB_DIR"/j*; do
+        [ -d "$_jx" ] || continue
+        job_is_running "${_jx##*/}" && return 0
+    done
+    return 1
+}
+
+job_is_running() {
+    _jrp=$(cat "$JOB_DIR/$1/pid" 2>/dev/null)
+    [ -n "$_jrp" ] && [ ! -f "$JOB_DIR/$1/status" ] && kill -0 "$_jrp" 2>/dev/null
+}
+
+# does the end of job $1 change what is on screen?
+job_relevant() {
+    _jd="$JOB_DIR/$1"
+    case "$(cat "$_jd/kind" 2>/dev/null)" in
+        trash|delete|trashdel|emptytrash)
+            [ -n "$_in_trash" ] && return 0 ;;
+    esac
+    [ -n "$_in_trash" ] && return 1
+    grep -Fqx -- "$PWD" "$_jd/dirs" 2>/dev/null
+}
+
+# the list again, the cursor and the marks where they were
+job_refresh() {
+    cursor_name=$(head -n1 "$JOBEV_FILE" 2>/dev/null)
+    cursor_marks=$(sed 1d "$JOBEV_FILE" 2>/dev/null)
+}
+
+# the Undo of the toast of a trash job
+job_undo() {
+    _jd="$JOB_DIR/$1"
+    [ -s "$_jd/trashed" ] || { notify "Nothing to undo"; return 0; }
+    _un=0
+    while IFS="$TAB" read -r _uf _ui _up; do
+        [ -e "$_uf" ] || [ -L "$_uf" ] || continue
+        _ud=$(dirname -- "$_up")
+        _ut=$_up
+        mkdir -p -- "$_ud"
+        if [ -e "$_ut" ] || [ -L "$_ut" ]; then
+            _udir=
+            [ -d "$_uf" ] && _udir=1
+            _ut=$(job_unique "$_ud" "$(basename -- "$_up")" "$_udir")
+        fi
+        mv -- "$_uf" "$_ut" && rm -f -- "$_ui" && _un=$((_un + 1))
+    done < "$_jd/trashed"
+    : > "$_jd/trashed"
+    notify "Restored $_un item$([ "$_un" = 1 ] || echo s)"
+}
+
+# Quitting while jobs run: ask, and cancel them
+job_quit_ok() {
+    [ "$MENU" = ntrm ] || return 0
+    # a closed window cannot be asked: the jobs go on and end by themselves
+    nt_alive || return 0
+    _jrun=
+    for _jx in "$JOB_DIR"/j*; do
+        [ -d "$_jx" ] || continue
+        job_is_running "${_jx##*/}" && _jrun="$_jrun ${_jx##*/}"
+    done
+    [ -n "$_jrun" ] || return 0
+    nt_dialog jobquit title="Operations are still running" \
+              text="Quit and cancel them?" ok="Quit and cancel" danger=on
+    [ "$dlg_key" = ok ] || return 1
+    for _jx in $_jrun; do job_cancel "$_jx"; done
+    sleep 0.6
+    return 0
 }
 
 # ==== devices utils ====
@@ -760,53 +1593,124 @@ blocks_mountpoint() {
 
 # mtp
 
+# simple-mtpfs lists devices as "N: description" and mounts them by the
+# positional index N. Entries produced for the menu have the layout
+#   MARK#MTP/N#FIELD
+# where FIELD is the mountpoint when mounted, and the label "N: description"
+# otherwise. The label is also the directory name below $MOUNTS_DIR.
+
+# third column of a devs_ls line (whitespace inside it is preserved)
+mtp_field() {
+    printf '%s\n' "$1" | sed 's/^[^ ]* *[^ ]* *//; s/[[:space:]]*$//'
+}
+
+# make a label safe as a directory name and as a devs_ls column
+mtp_label() {
+    printf '%s\n' "$1" | tr '/#' '__' | sed 's/^ *//; s/ *$//'
+}
+
+# normalised labels of the devices currently attached
+mtp_listed() {
+    simple-mtpfs -l 2>/dev/null | while IFS= read -r l; do
+        case "$l" in
+            [0-9]*:\ *) mtp_label "$l" ;;
+        esac
+    done
+}
+
+mtp_fm() {
+    if exists fusermount; then
+        fusermount "$@"
+    else
+        fusermount3 "$@"
+    fi
+}
+
+# unmount a mountpoint and remove its directory
+mtp_umount_path() {
+    mp="$1"
+    opt=-u
+    # stat fails on a mount whose device vanished (ENOTCONN)
+    [ -d "$mp" ] || opt=-uz
+    run_show fusermount "$opt" "$mp"
+    mtp_fm "$opt" "$mp" 2>&1 || return 1
+    rmdir "$mp" 2>/dev/null
+    echo "Unmounted $mp"
+}
+
 mtp_ls() {
     exists simple-mtpfs || return 0
-    mounted=$(command ls -1 "$MOUNTS_DIR")
-    [ "$mounted" ] && echo "$mounted" | while read -r d; do
-            num=$(echo "$d" | cut -d : -f1)
-            if mountpoint -q "$MOUNTS_DIR/$d"; then
-                echo "$MOUNTED#MTP/$num#$MOUNTS_DIR/$d"
-            else
-                rmdir "$MOUNTS_DIR/$d"
-            fi
-        done
-    mounted=$(command ls -1 "$MOUNTS_DIR")
-    if [ "$mounted" ]; then
-        simple-mtpfs -l | grep -v "$mounted"
-    else
-        simple-mtpfs -l
-    fi 2>/dev/null | while read -r d; do
-        num=$(echo "$d" | cut -d : -f1)
-        echo "$UNMOUNTED#MTP/$num#$d"
+
+    # mounted devices, and cleanup of leftovers
+    command ls -1 "$MOUNTS_DIR" 2>/dev/null | while IFS= read -r d; do
+        case "$d" in
+            [0-9]*:\ *) ;;
+            *) continue ;;
+        esac
+        p="$MOUNTS_DIR/$d"
+        if [ -d "$p" ] && mountpoint -q "$p" 2>/dev/null; then
+            echo "$MOUNTED#MTP/${d%%:*}#$p"
+        elif [ -d "$p" ]; then
+            rmdir "$p" 2>/dev/null # unmounted leftover
+        else
+            # dead mount, the device was unplugged
+            mtp_fm -uz "$p" >/dev/null 2>&1
+            rmdir "$p" 2>/dev/null
+        fi
+    done
+
+    # attached but not mounted
+    mtp_listed | while IFS= read -r l; do
+        mountpoint -q "$MOUNTS_DIR/$l" 2>/dev/null && continue
+        echo "$UNMOUNTED#MTP/${l%%:*}#$l"
     done
 }
 
 mtp_mount() {
-    is_mounted "$@" && return 1
-    dev=$(echo "$@" | awk '{$1=$2="";print $0}' | xargs)
-    num=$(echo "$dev" | cut -d : -f1)
-    mkdir -p "$MOUNTS_DIR/$dev"
-    if run simple-mtpfs --device "$num" "$MOUNTS_DIR/$dev" 2>&1; then
-        echo "Mounted $dev at $MOUNTS_DIR/$dev"
-    else
-        echo "Failed mounting $dev"
+    is_mounted "$1" && return 1
+    label=$(mtp_field "$1")
+    num=${label%%:*}
+    mp="$MOUNTS_DIR/$label"
+
+    # the index is positional, so check that it still names this device
+    mtp_listed | grep -Fxq -- "$label" || {
+        err "'$label' is no longer listed, reconnect it and try again"
+        err "Currently listed:"
+        mtp_listed | sed "s/^/    [/; s/\$/]/" >&2
+        return 1
+    }
+
+    mkdir -p -- "$mp" || return 1
+    if ! run simple-mtpfs --device "$num" "$mp" || ! mountpoint -q "$mp"; then
+        rmdir "$mp" 2>/dev/null
+        err "Failed mounting '$label'"
+        err "Unlock the device and select 'File transfer' (MTP) mode"
+        return 1
     fi
+
+    # a locked phone mounts fine but exposes no storage
+    if [ -z "$(command ls -A "$mp" 2>/dev/null)" ]; then
+        mtp_umount_path "$mp" >/dev/null 2>&1
+        err "'$label' exposes no storage"
+        err "Unlock the device, select 'File transfer' (MTP) mode, and retry"
+        return 1
+    fi
+
+    echo "Mounted $label at $mp"
 }
 
 mtp_unmount() {
-    is_mounted "$@" || return 1
-    mp=$(echo "$@" | awk '{$1=$2="";print $0}' | xargs)
-    {
-        run fusermount -u "$mp" &&
-            run rmdir "$mp" &&
-            echo "Unmounted $mp"
-    } 2>&1
+    is_mounted "$1" || return 1
+    mtp_umount_path "$(mtp_field "$1")"
 }
 
 mtp_mountpoint() {
-    mp=$(echo "$@" | awk '{$1=$2="";print $0}' | xargs)
-    [ -d "$mp" ] && echo "$mp"
+    f=$(mtp_field "$1")
+    case "$1" in
+        "$MOUNTED"*) mp="$f" ;;
+        *)           mp="$MOUNTS_DIR/$f" ;;
+    esac
+    [ -d "$mp" ] && printf '%s\n' "$mp"
 }
 
 # gvfs
@@ -942,14 +1846,23 @@ sync_progress() {
 unmount_cwd_if_mounted() {
     cwd="$PWD"
     dev=$(findmnt -T . -no source)
+    fst=$(findmnt -T . -no fstype)
+    root=$(findmnt -T . -no target)
     cd ||:
     reset_terminal
 
-    if [ "$dev" = 'gvfsd-fuse' ]; then
-        gio mount -u "$cwd"
-    else
-        udisksctl unmount --no-user-interaction -b "$dev"
-    fi 2>&1 || cd "$cwd" ||:
+    {
+        case "$fst:$root" in
+            fuse.simple-mtpfs:*|*:"$MOUNTS_DIR"/[0-9]*:\ *)
+                mtp_umount_path "$root" ;;
+            *)
+                if [ "$dev" = 'gvfsd-fuse' ]; then
+                    gio mount -u "$cwd"
+                else
+                    udisksctl unmount --no-user-interaction -b "$dev"
+                fi ;;
+        esac
+    } 2>&1 || cd "$cwd" ||:
 }
 
 mount_monitor() {
@@ -980,6 +1893,629 @@ mount_monitor() {
     done
 }
 
+# ==== ntrm backend ====
+#
+# fmz starts one `ntrm script' process when it starts and keeps it until it
+# exits: a window of its own, or, inside an ntrm terminal, an element that
+# covers the terminal. It stays where it is and only its content changes. Each
+# menu (a "view") is a set of commands sent over a fifo, and what the user does
+# comes back as events on another. The protocol is in PROTOCOL.md of ntrm.
+#
+# Views are made in subshells (res=$(... | menu_main_list)), which is why the
+# state that must survive them is in files, not variables. File descriptor 3
+# carries the commands and 4 the events.
+#
+# What the commands print (reset_terminal, run, info, ...) goes to a file.
+# reset_terminal shows that file, as it fills, in a box over the view.
+
+# VALUE as a quoted word; a newline is written as \n, which dialogs turn back
+nt_q() {
+    case "$1" in
+        *[\\\"]*|*"$NL"*)
+            printf '"'
+            printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
+                awk 'NR > 1 { printf "\\\\n" } { printf "%s", $0 }'
+            printf '"' ;;
+        *)  printf '"%s"' "$1" ;;
+    esac
+}
+
+# nt_fmt NAME WORD|KEY=VALUE...: a command line
+nt_fmt() {
+    printf ':: %s' "$1"
+    shift
+    for _nf; do
+        case "$_nf" in
+            *=*) printf ' %s=' "${_nf%%=*}"; nt_q "${_nf#*=}" ;;
+            *)   printf ' %s' "$_nf" ;;
+        esac
+    done
+    printf '\n'
+}
+
+nt_send() {
+    nt_fmt "$@" >&3
+}
+
+# false once the window was closed
+nt_alive() {
+    [ -n "$NT_PID" ] && kill -0 "$NT_PID" 2>/dev/null
+}
+
+# ---- dialogs and messages ----
+
+# nt_dialog ID [KEY=VALUE]...: sets dlg_key (ok, cancel, bN) and dlg_val
+nt_dialog() {
+    _nd=$1
+    shift
+    dlg_key= dlg_val=
+    nt_send ask "$_nd" "$@"
+    while nt_event <&4; do
+        case "$ev" in
+            answer)
+                [ "$ev_id" = "$_nd" ] || continue
+                dlg_key=$ev_button
+                dlg_val=$ev_vals
+                return 0 ;;
+            cancel) job_cancel "$ev_id" ;;
+            closed) return 1 ;;
+        esac
+    done
+    return 1
+}
+
+# nt_pick [--title T] [--free] [--wide] < LINES: prints the chosen line, or
+# with --free what was typed
+nt_pick() {
+    _pt= _pf= _pw=
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --title) _pt=$2; shift ;;
+            --free)  _pf=' free=on' ;;
+            --wide)  _pw=' wide=on' ;;
+        esac
+        shift
+    done
+    awk 'length($0) > 0' |
+        nt_block "ask pick kind=pick title=$(nt_q "$_pt")$_pf$_pw" >&3
+    while nt_event <&4; do
+        case "$ev" in
+            answer)
+                [ "$ev_id" = pick ] || continue
+                [ "$ev_button" = ok ] && printf '%s\n' "$ev_vals"
+                return 0 ;;
+            cancel) job_cancel "$ev_id" ;;
+            closed) return 1 ;;
+        esac
+    done
+    return 1
+}
+
+# prompt_text TITLE VALUE [select]: the typed text, nothing if cancelled
+prompt_text() {
+    case "$MENU" in
+        ntrm)
+            nt_dialog prompt title="$1" kind=input value="$2" select="${3:-all}" ok=OK
+            [ "$dlg_key" = ok ] && printf '%s' "$dlg_val" ;;
+        *)
+            echo | menu_interface --query "$2" --prompt "$1> " ;;
+    esac
+}
+
+# notify TEXT: a message that goes away by itself
+notify() {
+    case "$MENU" in
+        ntrm) nt_send note "$(nt_q "$1")" timeout=4000 ;;
+        *)    echo "$1" ;;
+    esac
+}
+
+# ---- the clipboard ----
+
+# nt_clip_set copy|cut < PATHS
+nt_clip_set() {
+    awk 'length($0) > 0' | nt_block "clip $1 files" >&3
+}
+
+nt_clip_clear() {
+    printf ':: clip copy files <<NT_END\nNT_END\n' >&3
+}
+
+# sets clip_mode (copy, cut or empty) and clip_list
+nt_clip_get() {
+    clip_mode= clip_list=
+    nt_send clip get
+    while nt_event <&4; do
+        case "$ev" in
+            clip)
+                if [ "$ev_kind" = files ]; then
+                    clip_mode=$ev_mode
+                    clip_list=$ev_vals
+                fi
+                return 0 ;;
+            cancel) job_cancel "$ev_id" ;;
+            closed) return 1 ;;
+        esac
+    done
+    return 1
+}
+
+# ---- history of the folders: back and forward ----
+hist_back= hist_fwd= hist_cur= hist_nav=
+
+hist_track() {
+    [ "$PWD" = "$hist_cur" ] && return 0
+    if [ -n "$hist_nav" ]; then
+        hist_nav=
+    else
+        [ -n "$hist_cur" ] && hist_back="$hist_cur
+$hist_back"
+        hist_fwd=
+    fi
+    hist_cur=$PWD
+}
+
+go_back() {
+    [ -n "$hist_back" ] || return 0
+    _to=$(printf '%s\n' "$hist_back" | head -n1)
+    hist_back=$(printf '%s\n' "$hist_back" | sed 1d)
+    hist_fwd="$hist_cur
+$hist_fwd"
+    hist_nav=1
+    cd -- "$_to" 2>/dev/null || hist_nav=
+}
+
+# back, else the parent folder
+nav_back() {
+    if [ -n "$hist_back" ]; then
+        go_back
+    else
+        cursor_name=$(basename "$PWD")
+        cd .. ||:
+    fi
+}
+
+# forward, else into the folder under the cursor
+nav_fwd() {
+    if [ -n "$hist_fwd" ]; then
+        go_fwd
+    elif [ -d "$f" ]; then
+        cd -- "$f" ||:
+    fi
+}
+
+go_fwd() {
+    [ -n "$hist_fwd" ] || return 0
+    _to=$(printf '%s\n' "$hist_fwd" | head -n1)
+    hist_fwd=$(printf '%s\n' "$hist_fwd" | sed 1d)
+    hist_back="$hist_cur
+$hist_back"
+    hist_nav=1
+    cd -- "$_to" 2>/dev/null || hist_nav=
+}
+
+hist_state() {
+    _b=off; _f=off
+    [ -n "$hist_back" ] && _b=on
+    [ -n "$hist_fwd" ] && _f=on
+    printf ':: tool tool.back enabled=%s\n:: tool tool.fwd enabled=%s\n' "$_b" "$_f"
+}
+
+# ---- the session ----
+
+menu_start() {
+    mkdir -p "$JOB_DIR" || return 1
+    : > "$LOG_TXT"
+
+    export FMZ_MENU=ntrm
+    ntrm_inline=
+    if [ -z "$ntrm_window" ] && "$ntrm_bin" --inside 2>/dev/null; then
+        ntrm_inline=1
+        set -- --mode=replace --size=100%x100% --modal=on
+    else
+        set -- --window --title="$NAME" --class="$NAME" --float=off --solid \
+            --unfocus=keep --size="${ntrm_dims:-1100x700}"
+    fi
+    # shellcheck disable=SC2086
+    nt_start "$@" $ntrm_opts || return 1
+
+    # the background jobs report to the window through its second input
+    FMZ_JOB_DIR=$JOB_DIR FMZ_JOB_AUX=$NT_AUX
+    export FMZ_JOB_DIR FMZ_JOB_AUX
+    trap 'menu_stop; exit 1' INT TERM HUP
+    trap menu_stop EXIT
+
+    # from here on what commands print goes to the text file. fd 5 and 6
+    # are the real stdout and stderr, for the answer at the end
+    exec 5>&1 6>&2
+    exec >> "$LOG_TXT" 2>&1
+
+    win_init
+}
+
+menu_stop() {
+    [ -n "$NT_PID" ] || return 0
+    nt_stop
+    exec 1>&5 2>&6 5>&- 6>&-
+}
+
+# the folder the view shows: ntrm tells when it changes
+nt_watch() {
+    _wo=$(cat "$TMP_DIR/watch" 2>/dev/null)
+    [ "$_wo" = "$1" ] && return 0
+    [ -n "$_wo" ] && nt_send unwatch "$_wo"
+    [ -n "$1" ] && nt_send watch "$1"
+    printf '%s' "$1" > "$TMP_DIR/watch"
+}
+
+# the window's own controls are handled in the main loop. What it sent is
+# data: it goes through a file, never through eval
+nt_own() {
+    printf '%s' "$1" > "$TMP_DIR/event"
+    printf '$ win_event_file\n'
+}
+
+# the cursor and the marks, to be kept over a new listing
+nt_keep_place() {
+    case "$ev_vals" in
+        *"$NL"*) printf '%s\n%s\n' "${ev_vals%%"$NL"*}" "$ev_vals" > "$JOBEV_FILE" ;;
+        *)       printf '%s\n' "$ev_vals" > "$JOBEV_FILE" ;;
+    esac
+}
+
+# a chosen item, never readable as a command by the main loop
+nt_value() {
+    case "$1" in
+        ''|/*|..) printf '%s\n' "$1" ;;
+        '$'*|'>'*) printf './%s\n' "$1" ;;
+        *) if [ -e "$1" ] || [ -L "$1" ]; then printf './%s\n' "$1"; else printf '%s\n' "$1"; fi ;;
+    esac
+}
+
+# $1: the function, the items are the values of the event
+nt_run_fun() {
+    case "$1" in
+        ''|*[!A-Za-z0-9_]*) return 0 ;;
+    esac
+    printf '%s\n' "$ev_vals" > "$TMP_FILE"
+    printf '$ run_fun %s %s\n' "$1" "$TMP_FILE"
+}
+
+# waits for what the user does with the view shown and prints the answer
+nt_answer() {
+    while nt_event <&4; do
+        case "$ev" in
+            accept)
+                [ -n "$_fofile" ] && [ "${ev_at:--1}" -ge 0 ] 2>/dev/null &&
+                    echo "$ev_at" > "$_fofile"
+                if [ "${ev_at:--1}" = -1 ]; then
+                    # nothing matched: what was typed, as with fzf
+                    [ -n "$_pq" ] && printf '%s\n' "$ev_query"
+                else
+                    nt_value "${ev_vals##*"$NL"}"
+                fi
+                return 0 ;;
+            menu)
+                case "$ev_entry" in
+                    fun.*)      nt_run_fun "${ev_entry#fun.}" ;;
+                    emptytrash) nt_own menu:emptytrash ;;
+                esac
+                return 0 ;;
+            emit)
+                [ -n "$_fofile" ] && [ "${ev_at:--1}" -ge 0 ] 2>/dev/null &&
+                    echo "$ev_at" > "$_fofile"
+                case "$ev_name" in
+                    quit)    return 0 ;;
+                    up)      echo .. ;;
+                    refresh) echo . ;;
+                    fun.*)   nt_run_fun "${ev_name#fun.}" ;;
+                    tool.*)  nt_own "tool:${ev_name#tool.}" ;;
+                    undo.*)  nt_own "toast:undo:${ev_name#undo.}" ;;
+                    job-done.*)
+                        job_relevant "${ev_name#job-done.}" || continue
+                        nt_keep_place
+                        printf '$ job_refresh\n' ;;
+                    watch)
+                        nt_keep_place
+                        printf '$ job_refresh\n' ;;
+                    *) continue ;;
+                esac
+                return 0 ;;
+            changed)
+                # ask where the cursor and the marks are, then list again.
+                # Not while a job is busy: its end does it
+                [ "$ev_vals" = "$_watch" ] && ! job_any_running && nt_send emit watch ;;
+            go)
+                case "$ev_from" in
+                    path)  nt_own "path:$ev_vals" ;;
+                    bar)   nt_own goto: ;;
+                    side)  nt_own "side:$ev_vals" ;;
+                    eject) nt_own "side-eject:$ev_vals" ;;
+                esac
+                return 0 ;;
+            drop)
+                printf '%s\n%s\n' "$ev_target" "$ev_vals" > "$TMP_FILE"
+                printf '$ drop_files %s %s\n' \
+                       "$([ "$ev_action" = move ] && echo move || echo copy)" "$TMP_FILE"
+                return 0 ;;
+            cancel) job_cancel "$ev_id" ;;
+            closed) return 1 ;;
+            error)  printf 'ntrm: %s\n' "$ev_vals" >&2 ;;
+        esac
+    done
+    return 1
+}
+
+# Shows a view with the lines of stdin as items and prints the answer.
+# It takes the usual fzf options of fmz and ignores the others:
+#   --prompt P --header H --query Q --multi --print-query
+#   --preview CMD           CMD is an argument vector, {} is the item
+#   --preview-window W
+# and these:
+#   --nt-bind 'KEY<TAB>ACTION' ACTION is an ntrm action, fun:NAME (answer
+#                              '$ run_fun NAME file'), lit:.. or lit:.
+#   --nt-main                  the bindings of the file list too
+#   --nt-icons                 the items are file names, show their icons
+#   --nt-noempty               drop empty lines
+#   --nt-focus-file F          write the index of the item under the cursor
+#   --nt-index N               start with the cursor on item N
+#   --nt-focus NAME            start with the cursor on NAME (wins over index)
+#   --nt-marks VALUES          items to mark, one per line
+#   --nt-watch DIR             refresh when DIR changes
+#   --nt-columns SPEC          table layout: 'Title:field[:type[:width]] ...'
+#   --nt-thumbs                images show themselves as their icon
+#   --nt-ansi                  the items are coloured, as by `ls --color'
+#   --nt-chrome                the main list: path bar, status bar and tools
+#   --nt-status-right TEXT     the right of the status bar
+# The answer is nothing if the user quits, else the last of the marked items
+# or the item under the cursor, else the query if --print-query.
+menu_ntrm() {
+    _prompt= _header= _query= _preview= _pvwin= _multi=off _icons=off _main= _ansi=off
+    _pq= _noempty= _fofile= _index= _binds= _focus= _columns= _thumbs=off
+    _chrome= _status_right= _path= _side= _delim= _dfield=1 _vfield=1 _group=
+    _empty= _empty_icon= _marks= _watch=
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --prompt)          _prompt="$2";          shift ;;
+            --header)          _header="$2";          shift ;;
+            --query)           _query="$2";           shift ;;
+            --preview)         _preview="$2";         shift ;;
+            --preview-window)  _pvwin="$2";           shift ;;
+            --multi)           _multi=on ;;
+            --print-query)     _pq=1 ;;
+            --nt-bind)         _binds="$_binds$2$NL"; shift ;;
+            --nt-main)         _main=1 ;;
+            --nt-icons)        _icons=on ;;
+            --nt-noempty)      _noempty=1 ;;
+            --nt-focus-file)   _fofile="$2";          shift ;;
+            --nt-index)        _index="$2";           shift ;;
+            --nt-focus)        _focus="$2";           shift ;;
+            --nt-marks)        _marks="$2";           shift ;;
+            --nt-watch)        _watch="$2";           shift ;;
+            --nt-columns)      _columns="$2";         shift ;;
+            --nt-group)        _group="$2";           shift ;;
+            --nt-thumbs)       _thumbs=on ;;
+            --nt-ansi)         _ansi=on ;;
+            --nt-chrome)       _chrome=1 ;;
+            --nt-status-right) _status_right="$2";    shift ;;
+            --nt-path)         _path="$2";            shift ;;
+            --nt-empty)        _empty="$2"; _empty_icon="$3"; shift 2 ;;
+            --nt-side-active)  _side="$2";            shift ;;
+            --nt-delim)        _delim="$2";           shift ;;
+            --nt-display)      _dfield="$2";          shift ;;
+            --nt-value)        _vfield="$2";          shift ;;
+        esac
+        shift
+    done
+    [ -n "$_main" ] && _binds="$main_bindings$_binds"
+    # the file list has one menu everywhere, the trash has two
+    _nt_menu_empty=ctx
+    [ -n "$_nt_menu" ] && _nt_menu_empty="$_nt_menu-empty"
+
+    _cursor=$_index
+    [ -n "$_focus" ] && _cursor="value:$_focus"
+    {
+        printf ':: unbind all\n'
+        hist_state
+        while IFS="$TAB" read -r _k _c _w; do
+            [ -n "$_k" ] || continue
+            case "$_c" in
+                fun:*)  nt_fmt bind "$_k" emit "fun.${_c#fun:}" ;;
+                lit:..) nt_fmt bind "$_k" emit up ;;
+                lit:.)  nt_fmt bind "$_k" emit refresh ;;
+                abort)  nt_fmt bind "$_k" emit quit ;;
+                *)      nt_fmt bind "$_k" "$(nt_q "$_c")" ;;
+            esac
+        done <<EOF
+$_binds
+EOF
+        [ -n "$_delim" ] || _dfield= _vfield=
+        nt_fmt set base="$PWD" files="$_icons" multi="$_multi" thumbs="$_thumbs" \
+               stay=on run=off ansi="$_ansi" prompt="$_prompt" header="$_header" \
+               fields="$_delim" label="${_dfield:-1}" value="${_vfield:-1}" \
+               columns="$_columns" group="$_group" query="$_query" cursor="$_cursor"
+        if [ -n "$_chrome" ]; then
+            nt_fmt set path="${_path:-$PWD}" path-home="$HOME" side-active="${_side:-$PWD}" \
+                   status='Items: %n%?m{, selected: %m}' status-right="$_status_right" \
+                   empty="${_empty:-Folder is empty}" empty-icon="${_empty_icon:-folder-symbolic}" \
+                   empty-filtered='Nothing matches' menu="${_nt_menu:-ctx}" \
+                   menu-empty="$_nt_menu_empty"
+        else
+            nt_fmt set path= status= status-right= empty='Nothing found' \
+                   empty-icon=edit-find-symbolic menu= menu-empty=
+        fi
+        if [ -n "$_preview" ]; then
+            case "$_pvwin" in
+                down*|bottom*) _pos=down ;;
+                *)             _pos=right ;;
+            esac
+            nt_fmt set preview="$_preview" preview-at="$_pos" preview-size=35
+        else
+            nt_fmt set preview=
+        fi
+        # one name per place: sent again for the same place, the view
+        # keeps its scroll position
+        _list=$(printf '%s|%s|%s|%s|%s' "$PWD" "$_prompt" "$_icons" "$_delim" "$_chrome" | tr '\n\r' '  ')
+        if [ -n "$_noempty" ]; then
+            awk 'length($0) > 0'
+        else
+            cat
+        fi | nt_block "items list=$(nt_q "$_list")"
+        [ -n "$_marks" ] && printf '%s\n' "$_marks" | nt_block mark
+    } >&3
+    nt_watch "$_watch"
+    nt_answer
+}
+
+# ---- the window's own controls: tools, path bar, sidebar ----
+
+# the right of the status bar of the main list
+status_right() {
+    _g=
+    exists git && {
+        _g=$(git branch --show-current 2>/dev/null)
+        [ -n "$_g" ] && _g="$_g  ·  "
+    }
+    _d=$(findmnt -T . -no avail,size 2>/dev/null |
+             awk 'NF >= 2 { printf "%s free of %s", $1, $2 }')
+    printf '%s%s' "$_g" "$_d"
+}
+
+place_icon() {
+    case "$1" in
+        "$HOME")            echo user-home-symbolic ;;
+        */Documents)        echo folder-documents-symbolic ;;
+        */Downloads)        echo folder-download-symbolic ;;
+        */Music)            echo folder-music-symbolic ;;
+        */Pictures)         echo folder-pictures-symbolic ;;
+        */Videos)           echo folder-videos-symbolic ;;
+        */Desktop)          echo user-desktop-symbolic ;;
+        /)                  echo drive-harddisk-symbolic ;;
+        *)                  echo folder-symbolic ;;
+    esac
+}
+
+# NAME VALUE ICON SECTION [eject]: a line of the sidebar
+side_line() {
+    printf '%s\t%s\t%s\t%s\t%s\n' "$(printf '%s' "$1" | tr '\t\n' '  ')" "$2" "$3" "$4" "$5"
+}
+
+# the sidebar: places and, from the device list, the mounted and
+# attachable devices. Only sent now and then (at the start and after
+# something was mounted), the device list is slow.
+side_send() {
+    {
+        side_line Home "$HOME" user-home-symbolic places
+        echo "$bookmarks" | tr ':' '\n' | while IFS= read -r _b; do
+            _b=$(eval "printf '%s' $_b" 2>/dev/null)
+            [ -d "$_b" ] || continue
+            [ "$_b" = "$HOME" ] && continue
+            side_line "$(basename "$_b")" "$_b" "$(place_icon "$_b")" places
+        done
+        side_line Trash Trash user-trash-symbolic places
+        side_line 'File System' / drive-harddisk-symbolic places
+        devs_ls 2>/dev/null | while IFS= read -r _l; do
+            [ -n "$_l" ] || continue
+            _name=$(echo "$_l" | awk '{ n = $3; sub(".*/", "", n); if (n == "" || n ~ /^\(/) n = $2; print n }')
+            case "$_l" in
+                "$MOUNTED"*) side_line "$_name" "$_l" drive-removable-media-symbolic devices eject ;;
+                *)           side_line "$_name" "$_l" drive-harddisk-symbolic devices ;;
+            esac
+        done
+    } | nt_block side >&3
+}
+
+# an entry of a menu: ID LABEL [OPTIONS]
+_e() {
+    printf '%s\t%s\t%s\n' "$1" "$2" "$3"
+}
+
+# the layout, sort and zoom entries of the View menu, also in the context menus
+view_items() {
+    _e layout-grid   'Grid'                      'do=layout-grid key=Ctrl+1'
+    _e layout-list   'List'                      'do=layout-list key=Ctrl+2'
+    _e layout-table  'Details'                   'do=layout-table key=Ctrl+3'
+    echo -
+    _e s0 'Sort as listed'            'do="sort none"'
+    _e s1 'Sort by name'              'do="sort Name"'
+    _e s2 'Sort by size'              'do="sort Size"'
+    _e s3 'Sort by modification time' 'do="sort Modified"'
+    _e s4 'Sort by type'              'do="sort Type"'
+    _e sr 'Reverse order'             'do=sort-reverse'
+    echo -
+    _e zi 'Zoom in'    'do=zoom-in key=Ctrl++'
+    _e zo 'Zoom out'   'do=zoom-out key=Ctrl+-'
+    _e zr 'Reset zoom' 'do=zoom-reset key=Ctrl+0'
+}
+
+# the menus: of the view button, of a right click on an item (ctx) and on the
+# empty space (ctx-empty). Sent again when "hidden files" changes
+win_menus() {
+    _h=
+    [ -f "$HIDDEN_FILE" ] && _h=' checked=on'
+    {
+        view_items
+        echo -
+        _e fun.tog_hidden 'Show hidden files' "key=Ctrl+H$_h"
+        _e fun.show_help  'Help'              'key=F1'
+    } | nt_block 'menu view' >&3
+    printf '%s' "$funs" | grep . | grep -v '^menu ' |
+        while read -r _fn _fl; do
+            _e "fun.$_fn" "$_fl"
+        done | nt_block 'menu ctx' >&3
+}
+
+win_init() {
+    {
+        printf ':: tool tool.sidebar icon=sidebar-show-symbolic do=toggle-side tip="Sidebar (F9)"\n'
+        printf ':: tool tool.back icon=go-previous-symbolic tip="Back (Alt+Left)" enabled=off\n'
+        printf ':: tool tool.fwd icon=go-next-symbolic tip="Forward (Alt+Right)" enabled=off\n'
+        printf ':: tool tool.up icon=go-up-symbolic tip="Parent folder (Alt+Up)"\n'
+        printf ':: tool tool.search side=end icon=system-search-symbolic do=toggle-search tip="Filter (or just type)"\n'
+        printf ':: tool tool.preview side=end icon=view-dual-symbolic do=toggle-preview tip="Preview (F3)"\n'
+        printf ':: tool tool.view side=end icon=view-more-symbolic menu=view tip="View and sort (F8)"\n'
+        # the default layout; what the user chose last time wins over it
+        nt_fmt set layout="${ntrm_layout:-grid}"
+        nt_fmt set remember="$NAME"
+    } >&3
+    win_menus
+    side_send
+}
+
+# a click in the window's own controls, run in the main loop like any command
+# from a key
+win_event_file() {
+    win_event "$(cat "$TMP_DIR/event" 2>/dev/null)"
+}
+
+win_event() {
+    _ck=$1
+    _ca=${_ck#*:}
+    case "$_ck" in
+        tool:back) go_back ;;
+        tool:fwd)  go_fwd ;;
+        tool:up)
+            cursor_name=$(basename "$PWD")
+            cd .. ||: ;;
+        side:Trash|path:Trash)
+            goto_run Trash ;;
+        goto:*)
+            goto ;;
+        path:*|side:*)
+            if [ -d "$_ca" ]; then
+                cd -- "$_ca" ||:
+            else
+                goto_run "$_ca"
+                side_send
+            fi ;;
+        toast:undo:*)
+            job_undo "${_ca#undo:}" ;;
+        side-eject:*)
+            goto_run "UNMOUNT $_ca"
+            side_send ;;
+    esac
+}
+
 # ==== menu interface ====
 
 fzf_opts_push() {
@@ -995,6 +2531,12 @@ fzf_opts_clear() {
 }
 
 menu_base() {
+    case "$MENU" in
+        ntrm)
+            menu_ntrm "$@"
+            return ;;
+    esac
+
     fzf_opts_clear
     fzf_opts_push                \
         --ansi                   \
@@ -1029,7 +2571,11 @@ menu_base() {
 
 reset_terminal() {
     case "$MENU" in
-        fzf) tput rmcup ;;
+        fzf)   tput rmcup ;;
+        ntrm)
+            LOG_SHOWN=1
+            nt_send ask log kind=log title=Output file="$LOG_TXT" \
+                    offset="$(wc -c < "$LOG_TXT" | tr -d ' ')" ;;
     esac
 }
 
@@ -1041,6 +2587,15 @@ menu_interface() {
                 --print-query \
                 --info=hidden \
                 "$@" | tail -n1 ;;
+        ntrm)
+            _mt=
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    --prompt) _mt=$(printf '%s' "$2" | sed 's/[> ]*$//'); shift ;;
+                esac
+                shift
+            done
+            nt_pick --title "$_mt" ;;
     esac
 }
 
@@ -1064,6 +2619,11 @@ menu_search() {
                 --preview="$(pv_cmd)"      \
                 --layout=reverse           \
                 --info=inline ;;
+        ntrm)
+            menu_ntrm                      \
+                --nt-icons                 \
+                --preview-window "$PV_WIN" \
+                --preview "$(pv_argv preview_path)" ;;
     esac
 }
 
@@ -1077,6 +2637,21 @@ menu_goto() {
                 --preview="$pv"              \
                 --preview-window='bottom:1%' \
                 --prompt='Go to> ' ;;
+        ntrm)
+            _gt=$(nt_pick --title "Go to" --free --wide)
+            case "$_gt" in
+                '~'|'~/'*) _gt="$HOME${_gt#?}" ;;
+            esac
+            if [ -f "$_gt" ]; then
+                printf '%s %s\n' "$RECENT" "$_gt"
+            else
+                [ -z "$_gt" ] || [ -d "$_gt" ] || [ "$_gt" = Trash ] ||
+                    case "$_gt" in
+                        "$MOUNTED"*|"$UNMOUNTED"*|UNMOUNT*|"$RECENT"*) ;;
+                        *) notify "No such file or folder: $_gt" ;;
+                    esac
+                printf '%s\n' "$_gt"
+            fi ;;
     esac
 }
 
@@ -1089,6 +2664,8 @@ menu_trash() {
                 --layout reverse                            \
                 --header "Trash"                            \
                 --info inline ;;
+        ntrm)
+            trash_view ;;
     esac
 }
 
@@ -1106,6 +2683,22 @@ menu_main_list_real() {
                 --info inline              \
                 --print-query              \
                 "$@" | tail -n1 ;;
+        ntrm)
+            menu_ntrm                               \
+                --multi                             \
+                --nt-main                           \
+                --nt-icons                          \
+                --nt-thumbs                         \
+                $(nt_colorable . && echo --nt-ansi) \
+                --nt-group dirs                     \
+                --nt-columns 'Name:1 Size:@size:num:80 Modified:@mtime:136 Type:@type:120' \
+                --preview-window "$PV_WIN"          \
+                --preview "$(pv_argv preview_path)" \
+                --nt-chrome                         \
+                --nt-status-right "$(status_right)" \
+                --query "$query"                    \
+                --print-query                       \
+                "$@" | tail -n1 ;;
     esac
 }
 
@@ -1118,19 +2711,31 @@ menu_main_list() {
     else
         pos=1
     fi
-    menu_main_list_real                                      \
-        --sync                                               \
-        --bind "focus:execute-silent(echo {n} > $selection)" \
-        --bind "start:pos($pos)"
+    case "$MENU" in
+        fzf)
+            menu_main_list_real                                      \
+                --sync                                               \
+                --bind "focus:execute-silent(echo {n} > $selection)" \
+                --bind "start:pos($pos)" ;;
+        ntrm)
+            # the selection file holds the index of the item, from 0
+            # the name of the folder we came from wins over the saved index
+            menu_main_list_real              \
+                --nt-focus-file "$selection" \
+                --nt-focus "$cursor_name"    \
+                --nt-marks "$cursor_marks"   \
+                --nt-watch "$PWD"            \
+                --nt-index $((pos - 1)) ;;
+    esac
 }
 
 # ==== operations ====
 
 search() {
     res=$(if exists fd; then
-              fd --color=always -L -H -t f
+              fd --color=always -L -H -t f -E "*$NL*"
           else
-              find . -type f
+              find . -type f ! -path "*$NL*"
           fi | menu_search)
     d=$(dirname "$res")
     query=$(basename "$res")
@@ -1145,26 +2750,84 @@ open_with_pick() {
         sed -En 's/(.+)\).+/\1/p'
 }
 
+# ---- Open with, through gio (ntrm) ----
+
+# the full path of the desktop file with id $1
+desktop_path() {
+    _dd=${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}
+    _ids=$(printf '%s' "$1" | tr '-' '/')
+    IFS=:
+    for _d in $_dd; do
+        for _c in "$_d/applications/$1" "$_d/applications/$_ids"; do
+            [ -f "$_c" ] && { printf '%s' "$_c"; unset IFS; return 0; }
+        done
+    done
+    unset IFS
+    return 1
+}
+
+# the applications that handle the type of file $1: "id<TAB>name" lines
+open_with_apps() {
+    _mime=$(gio info -a standard::content-type -- "$1" 2>/dev/null |
+                sed -n 's/^ *standard::content-type: *//p')
+    [ -n "$_mime" ] || return 1
+    gio mime "$_mime" 2>/dev/null | sed -n 's/^[[:space:]]\+\([^[:space:]]*\.desktop\)$/\1/p' |
+        awk '!seen[$0]++' |
+        while read -r _id; do
+            _p=$(desktop_path "$_id") || continue
+            grep -q '^NoDisplay=true' "$_p" && continue
+            _n=$(sed -n 's/^Name=//p' "$_p" | head -n1)
+            printf '%s\t%s\n' "$_id" "${_n:-$_id}"
+        done
+}
+
+# open_with_gio [default]: choose an application for $f, run it; with
+# "default" it also becomes the default for the type
+open_with_gio() {
+    _apps=$(open_with_apps "$f")
+    _sel=$({
+        printf '%s\n' "$_apps" | sed '/^$/d' | awk -F '\t' '{ print $2 "  (" $1 ")" }'
+        echo "Other command..."
+    } | menu_interface --prompt "Open with> ")
+    [ -n "$_sel" ] || return 0
+    if [ "$_sel" = "Other command..." ]; then
+        _cmd=$(prompt_text "Command to open the file with" "")
+        [ -n "$_cmd" ] || return 0
+        # shellcheck disable=SC2086
+        ( setsid $_cmd "$f" < /dev/null > /dev/null 2>&1 & )
+        return 0
+    fi
+    _id=$(printf '%s' "$_sel" | sed -n 's/.*(\([^()]*\.desktop\))$/\1/p')
+    _p=$(desktop_path "$_id") || { notify "No such application: $_id"; return 1; }
+    ( setsid gio launch "$_p" "$f" < /dev/null > /dev/null 2>&1 & )
+    if [ "$1" = default ]; then
+        gio mime "$_mime" "$_id" > /dev/null 2>&1 &&
+            notify "$_id is now the default"
+    fi
+}
+
 open_with() {
+    [ "$MENU" = ntrm ] && { open_with_gio; return; }
     n=$(open_with_pick "$f")
     [ "$n" ] && echo "$n" |
             mimeopen --ask "$f" >/dev/null 2>/dev/null &
 }
 
 open_with_def() {
+    [ "$MENU" = ntrm ] && { open_with_gio default; return; }
     n=$(open_with_pick "$f")
     [ "$n" ] && echo "$n" |
             mimeopen --ask-default "$f" >/dev/null 2>/dev/null &
 }
 
 open_with_editor() {
-    tput rmcup
-    "$EDITOR" "$f"
+    term_run "$EDITOR" "$f"
 }
 
 copy() {
     [ -n "$fx" ] || return
-    exists xclip &&
+    [ "$MENU" = ntrm ] && printf '%s\n' "$fx" | nt_clip_set copy
+    [ "$MENU" != ntrm ] && exists xclip &&
         printf '%s' "$fx" | xclip -i -selection clipboard
     (umask 177
      {
@@ -1175,7 +2838,8 @@ copy() {
 
 move() {
     [ -n "$fx" ] || return
-    exists xclip &&
+    [ "$MENU" = ntrm ] && printf '%s\n' "$fx" | nt_clip_set cut
+    [ "$MENU" != ntrm ] && exists xclip &&
         printf '%s' "$fx" | xclip -i -selection clipboard
     (umask 177
      {
@@ -1185,9 +2849,19 @@ move() {
 }
 
 paste() {
+    if [ "$MENU" = ntrm ]; then
+        # the system clipboard first (files copied in another program too)
+        nt_clip_get
+        if [ -n "$clip_mode" ]; then
+            job_paste "$([ "$clip_mode" = cut ] && echo move || echo copy)" "$clip_list"
+            [ "$clip_mode" = cut ] && nt_clip_clear
+            return
+        fi
+    fi
     [ -f "$OP_FILE" ] || return
     { read -r mode; list=$(cat); } < "$OP_FILE"
     [ -n "$list" ] || return
+    [ "$MENU" = ntrm ] && { job_paste "$mode" "$list"; return; }
 
     if exists cp-p; then
         srcf=$(mktemp)
@@ -1232,13 +2906,36 @@ delete() {
     if [ "$count" -gt 1 ]; then
         prompt='Delete multiple files?'
     else
-        prompt="Delete $f?"
+        prompt="Delete \"$(basename -- "$f")\"?"
     fi
-    ans=$({
-             echo 'Trash'
-             echo 'Delete permanently'
-             echo 'Cancel'
-         } | menu_interface --prompt "$prompt> ")
+    case "$MENU" in
+        ntrm)
+            nt_dialog del title="$prompt" \
+                      text="Files are moved to the trash, or removed for good." \
+                      buttons="Move to Trash|Delete permanently" danger=on
+            case "$dlg_key" in
+                b1) ans=Trash ;;
+                b2) ans='Delete permanently' ;;
+                *)  ans=Cancel ;;
+            esac ;;
+        *)
+            ans=$({
+                     echo 'Trash'
+                     echo 'Delete permanently'
+                     echo 'Cancel'
+                 } | menu_interface --prompt "$prompt> ") ;;
+    esac
+
+    if [ "$MENU" = ntrm ]; then
+        _dn=$(printf '%s\n' "$fx" | grep -c .)
+        case "$ans" in
+            Trash)
+                printf '%s\n' "$fx" | job_start trash "$(job_title trash "$_dn" "$f")" "$PWD" "" ;;
+            Delete*)
+                printf '%s\n' "$fx" | job_start delete "$(job_title delete "$_dn" "$f")" "$PWD" "" ;;
+        esac
+        return 0
+    fi
 
     echo "$fx" | while read -r file; do
         case "$ans" in
@@ -1258,12 +2955,10 @@ rename() {
 
     if [ "$count" = 1 ]; then
         f=$(basename -- "$f")
-        name=$(echo | menu_interface \
-                          --query "$f" \
-                          --prompt "Rename> ")
+        name=$(prompt_text "Rename" "$f" stem)
         [ "$name" ] && {
             if [ -e "$name" ]; then
-                echo "$name already exists"
+                notify "$name already exists"
             elif [ "$name" ] && [ "$name" != "$f" ]; then
                 mv -- "$f" "$name"
                 selection_set_selected "$name"
@@ -1275,17 +2970,19 @@ rename() {
 }
 
 rename_all() {
-    vidir
+    term_run vidir
 }
 
 chmod_op() {
-    tput rmcup
+    [ "$MENU" = fzf ] && tput rmcup
     m=$({
            echo +x
            echo -x
            echo 644
            echo 755
+           [ "$MENU" = ntrm ] && echo 'Other...'
        } | menu_interface --prompt 'chmod> ')
+    [ "$m" = 'Other...' ] && m=$(prompt_text "chmod mode" "")
     [ -n "$m" ] || return
     case "$m" in
         +x|-x|[0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) ;;
@@ -1297,21 +2994,58 @@ chmod_op() {
 }
 
 du_op() {
-    tput rmcup
-    du -sh "$f"
-    wait_user
+    case "$MENU" in
+        ntrm)
+            notify "Calculating..."
+            _dt=$(echo "$fx" | while IFS= read -r _df; do
+                      [ -n "$_df" ] && du -sh -- "$_df" 2>/dev/null
+                  done)
+            nt_dialog du title="Disk usage" text="$_dt" ok=Close cancel= mono=on wide=on ;;
+        *)
+            reset_terminal
+            du -sh "$f"
+            wait_user ;;
+    esac
+}
+
+# the properties of $f as lines of "Name: value"
+props_text() {
+    _pf=$1
+    _pt=$(stat -c '%F' -- "$_pf" 2>/dev/null)
+    _pm=$(file -b --mime-type -- "$_pf" 2>/dev/null)
+    _ps=$(stat -c '%s' -- "$_pf" 2>/dev/null)
+    printf 'Name:         %s\n' "$(basename -- "$_pf")"
+    printf 'Type:         %s%s\n' "$_pt" "${_pm:+ ($_pm)}"
+    printf 'Location:     %s\n' "$(dirname -- "$(realpath -s -- "$_pf")")"
+    if [ -d "$_pf" ]; then
+        printf 'Contents:     %s items\n' "$(command ls -A -- "$_pf" 2>/dev/null | wc -l)"
+    else
+        printf 'Size:         %s (%s bytes)\n' "$(numfmt --to=iec "$_ps" 2>/dev/null || echo "$_ps B")" "$_ps"
+    fi
+    [ -L "$_pf" ] && printf 'Link to:      %s\n' "$(readlink -- "$_pf")"
+    stat -c 'Permissions:  %A (%a)
+Owner:        %U:%G
+Modified:     %y
+Accessed:     %x
+Changed:      %z' -- "$_pf" 2>/dev/null | sed 's/\.[0-9]* +[0-9]*$//'
 }
 
 stat_op() {
-    tput rmcup
-    stat "$f"
-    wait_user
+    case "$MENU" in
+        ntrm)
+            nt_dialog props title="Properties" text="$(props_text "$f")" \
+                      ok=Close cancel= mono=on wide=on ;;
+        *)
+            reset_terminal
+            stat "$f"
+            wait_user ;;
+    esac
 }
 
 mkfolder() {
-    name=$(echo | menu_interface --prompt 'New folder name> ')
+    name=$(prompt_text "New folder" "")
     if [ -e "$name" ]; then
-        echo "$name already exists"
+        notify "$name already exists"
     elif [ "$name" ]; then
         mkdir -p "$name"
         cd -- "$name" || return 1
@@ -1319,9 +3053,9 @@ mkfolder() {
 }
 
 mkfile() {
-    name=$(echo | menu_interface --prompt 'New file name> ')
+    name=$(prompt_text "New file" "")
     if [ -e "$name" ]; then
-        echo "$name already exists"
+        notify "$name already exists"
     elif [ "$name" ]; then
         touch "$name"
         selection_set_selected "$name"
@@ -1330,6 +3064,7 @@ mkfile() {
 
 new() {
     res=$(printf 'Folder\nFile' | menu_interface --prompt "New> ")
+    [ "$MENU" = ntrm ] && [ -z "$res" ] && return 0
     case "$res" in
         'Folder') mkfolder ;;
         'File')   mkfile   ;;
@@ -1364,12 +3099,18 @@ mkarchive() {
         *) err "Invalid archive type '$type'"; return 1 ;;
     esac
     name=$(basename "$(realpath -- "$f")" | cut -d . -f1)
-    name=$(echo | menu_interface --prompt 'Archive name> ' --query "$name")
-    reset_terminal
+    name=$(prompt_text "Archive name" "$name")
+    [ "$MENU" = ntrm ] || reset_terminal
     [ -z "$name" ] && {
-        info "No name provided for the $type, skipping"
+        [ "$MENU" = ntrm ] || info "No name provided for the $type, skipping"
         return 1
     }
+    if [ "$MENU" = ntrm ]; then
+        _an=$(printf '%s\n' "$fx" | grep -c .)
+        printf '%s\n' "$fx" | relativify |
+            job_start archive "$(job_title archive "$_an" "$f")" "$PWD" "" "$type$TAB$name"
+        return 0
+    fi
     printf '%s' "$fx" | relativify |
         xargs -d '\n' "$SELF" --eval "mk$type" "$name"
 }
@@ -1399,7 +3140,7 @@ goto_items() {
 goto_run() {
     res="$1"
     confirm=
-    reset_terminal
+    [ "$MENU" = fzf ] && reset_terminal
     case "$res" in
         "$RECENT"*)
             res=$(echo "$res" | cut -d ' ' -f2-)
@@ -1409,29 +3150,35 @@ goto_run() {
         "$MOUNTED"*)
             res=$(devs_mountpoint "$res") ;;
         "$UNMOUNTED"*)
+            [ "$MENU" = ntrm ] && reset_terminal
             echo 'Mounting...'
             devs_mount "$res" &&
                 res=$(devs_mountpoint "$res")
             confirm=1 ;;
         'UNMOUNT'*)
+            [ "$MENU" = ntrm ] && reset_terminal
             echo 'Unmounting...'
+            line=$(echo "$res" | cut -d ' ' -f2-)
             mnt_here=$(findmnt -T . -no source)
             mnt_there=$(echo "$res" | awk '{print $3}')
-            if [ "$mnt_here" = "$mnt_there" ]; then
-                cd ||:
+            mp=$(devs_mountpoint "$line")
+            inside=
+            [ "$mnt_here" = "$mnt_there" ] && inside=1
+            if [ -n "$mp" ]; then
+                case "$PWD/" in
+                    "$mp"/*) inside=1 ;;
+                esac
             fi
+            [ "$inside" ] && { cd ||:; }
             run sync_progress
-            line=$(echo "$res" | cut -d ' ' -f2-)
             devs_unmount "$line" || {
-                mp=$(lsblk "$mnt_there" -no mountpoint)
-                err "Failed unmounting from $mp"
-                if exists lsof; then
+                err "Failed unmounting${mp:+ from $mp}"
+                if [ -n "$mp" ] && exists lsof; then
                     run lsof "$mp"
                     pids=$(lsof "$mp" 2>/dev/null |
                                tail -n +2 | awk '{print $2}' | tr '\n' ' ')
-                    ask 'Kill all of the above? [y/N]'
-                    read -r ans
-                    if [ "$ans" = y ]; then
+                    if yesno 'Kill all of the above?' \
+                             "$(lsof "$mp" 2>/dev/null)"; then
                         # shellcheck disable=SC2086
                         run kill $pids
                         devs_unmount "$line" ||
@@ -1441,7 +3188,11 @@ goto_run() {
             }
             confirm=1 ;;
         'Trash')
-            trash_menu ;;
+            case "$MENU" in
+                ntrm) trash_view ;;
+                *)     trash_menu ;;
+            esac
+            res=$PWD ;;
     esac
 
     [ "$confirm" ] && wait_user
@@ -1463,16 +3214,20 @@ goto() {
 }
 
 shell() {
-    reset_terminal
-    $SHELL
+    term_run "$SHELL"
 }
 
 tog_hidden() {
-    if [ -f "$HIDDEN_FILE" ]; then
+    # shown for this run only (--select of a hidden file): now hidden
+    if [ -n "$show_hidden" ] && [ ! -f "$HIDDEN_FILE" ]; then
+        show_hidden=
+    elif [ -f "$HIDDEN_FILE" ]; then
         rm "$HIDDEN_FILE"
+        show_hidden=
     else
         touch "$HIDDEN_FILE"
     fi
+    [ "$MENU" = ntrm ] && win_menus
 }
 
 dnd() {
@@ -1508,12 +3263,22 @@ sort_by_size() {
 
 # ==== main ui ====
 
+# ntrm takes the colour codes out of a name before it reports it, so colours
+# are only safe in a folder where no name holds such a code itself
+nt_colorable() {
+    [ -d "$1" ] || return 0
+    [ -z "$(find "$1/" -maxdepth 1 -name "*$(printf '\033')*" 2>/dev/null |
+            head -n 1)" ]
+}
+
 list() {
     lsopts=
-    lsopts="$lsopts -1 -N -v"
-    lsopts="$lsopts --group-directories-first"
-    lsopts="$lsopts --color=always"
-    if [ -f "$HIDDEN_FILE" ]; then
+    # -w0: without it, ls ends a coloured name wider than the line with an
+    # erase code (ESC[K), which then counts as part of the name
+    lsopts="$lsopts -1 -N -v -w0 --group-directories-first"
+    { [ "$MENU" != ntrm ] || nt_colorable "${1:-.}"; } &&
+        lsopts="$lsopts --color=always"
+    if [ -f "$HIDDEN_FILE" ] || [ -n "$show_hidden" ]; then
         lsopts="$lsopts -A"
     fi
 
@@ -1539,11 +3304,30 @@ list() {
     [ "$sort_reverse" = reverse ] &&
         lsopts="$lsopts --reverse"
 
+    # A name with a line break would be listed as several names, and acting
+    # on one of them could hit another file: such names are left out
     # shellcheck disable=SC2086
-    res=$(command ls $lsopts "$@")
+    res=$(command ls $lsopts --ignore="*$NL*" "$@")
+    if [ "$res" ] && [ "$sort" = none ]; then
+        # ls does not group an unsorted listing: put folders, and links to
+        # folders, before the rest here
+        _ldir=.
+        [ -d "$1" ] && _ldir=$1
+        # the folder names, an empty line, then the listing. They go through a
+        # pipe: in the environment a big folder is too long to pass on
+        res=$({ (cd -- "$_ldir" 2>/dev/null &&
+                    find . -mindepth 1 -maxdepth 1 -xtype d ! -name "*$NL*" \
+                         -printf '%f\n')
+                echo
+                printf '%s\n' "$res"; } | awk '
+            !body { if ($0 == "") body = 1; else d[$0] = 1; next }
+            { name = $0; gsub(/\033\[[0-9;]*m/, "", name)
+              if (name in d) print; else rest[++n] = $0 }
+            END { for (i = 1; i <= n; i++) print rest[i] }')
+    fi
     if [ "$res" ]; then
         echo "$res"
-    else
+    elif [ "$MENU" != ntrm ]; then
         echo "$EMPTY"
     fi
 }
@@ -1556,12 +3340,17 @@ header() {
     dev=$(findmnt -T . -no "source,avail,size,label" |
               awk '$4 != "" {$4 = $4" "};
                    {printf "%s%s (%s/%s)", $4, $1, $2, $3}')
-    max_cwd_len=$(tput cols)
-    if [ "$PV_WIN" = 'right:50%' ]; then
-        max_cwd_len=$((max_cwd_len / 4))
-    else
-        max_cwd_len=$((max_cwd_len / 2))
-    fi
+    case "$MENU" in
+        ntrm)
+            max_cwd_len=120 ;;
+        *)
+            max_cwd_len=$(tput cols)
+            if [ "$PV_WIN" = 'right:50%' ]; then
+                max_cwd_len=$((max_cwd_len / 4))
+            else
+                max_cwd_len=$((max_cwd_len / 2))
+            fi ;;
+    esac
     cwd=$(pwd | sed "s@$HOME@~@")
     cwd_len="${#cwd}"
     [ "$cwd_len" -gt "$max_cwd_len" ] && {
@@ -1577,17 +3366,64 @@ preview() {
     shift
     f="$1"
     id="$6"
-    if [ "$use_stpv" = 1 ]; then
+    if [ "$use_stpv" = 1 ] && [ "$MENU" = fzf ]; then
         stpvimg --clear "$id"
     fi
     if [ -d "$f" ]; then
         list "$f"
     elif [ "$use_stpv" = 1 ]; then
         stpv "$@"
+    elif [ "$MENU" = ntrm ]; then
+        preview_file "$f"
     else
         cat -- "$f" 2>/dev/null ||
             file -- "$f"
     fi
+}
+
+# ntrm shows a first line "@@image PATH" as the image itself
+preview_file() {
+    mime=$(file -b --mime-type -- "$1" 2>/dev/null)
+    case "$mime" in
+        image/*)
+            printf '@@image %s\n' "$(realpath -- "$1")" ;;
+        text/*|inode/x-empty|application/json|application/xml|\
+application/javascript|application/x-shellscript|application/x-sh)
+            head -c 65536 -- "$1" 2>/dev/null ;;
+        '')
+            head -c 65536 -- "$1" 2>/dev/null ;;
+        *)
+            file -b -- "$1" ;;
+    esac
+}
+
+# the preview of ntrm: run by the window itself, without a shell
+preview_path() {
+    [ -e "$1" ] || [ -L "$1" ] || return 0
+    exists stpv && USE_STPV=1
+    _pb=$(
+        if [ -d "$1" ]; then
+            MENU=ntrm list "$1"
+        elif [ "$USE_STPV" = 1 ]; then
+            stpv "$1"
+        else
+            preview_file "$1"
+        fi)
+    case "$_pb" in
+        '@@image '*) ;;
+        *) stat --printf '%A  %U:%G\n%s bytes, %.16y\n\n' -- "$1" ;;
+    esac
+    printf '%s\n' "$_pb"
+}
+
+trash_preview_path() {
+    [ -n "$1" ] && trash_preview "$(trash_path_line "$1")"
+}
+
+# the argument vector ntrm runs to preview an item, "{}"
+pv_argv() {
+    _pa=$(printf '%s' "$SELF" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+    printf '"%s" --menu ntrm --eval %s {}' "$_pa" "$1"
 }
 
 pv_cmd() {
@@ -1611,10 +3447,17 @@ pv_cmd() {
 }
 
 update_term_size() {
-    W=$(tput cols)
-    H=$(tput lines)
+    case "$MENU" in
+        fzf) W=$(tput cols)
+             H=$(tput lines) ;;
+        *)   W=100
+             H=40 ;;
+    esac
 
     case "$MENU" in
+        ntrm)
+            PV_WIN='right:50%'
+            PV_X= ; PV_Y= ; PV_W= ; PV_H= ;;
         fzf)
             if [ "$W" -le 55 ] && [ "$H" -le 15 ]; then
                 PV_WIN='down:1%'
@@ -1672,7 +3515,9 @@ doingit() {
 doit() {
     (umask 177 && > "$PENDING_FILE")
 
+    [ "$MENU" = ntrm ] && show_up=
     while :; do
+        hist_track
         selection=$(selection_file .)
 
         [ "$TMUX" ] && {
@@ -1690,8 +3535,9 @@ doit() {
                  }
              } | menu_main_list)
         res=$(check_forced_res "$res")
+        cursor_name= cursor_marks=
 
-        [ "$USE_STPV" ] &&
+        [ "$USE_STPVIMG" ] &&
             stpvimg --clear $ID
 
         if [ -e "$res" ]; then
@@ -1704,14 +3550,21 @@ doit() {
                     }
                 else
                     [ "$TMUX" ] && tmux set automatic-rename on
+                    # inside ntrm the opener may want the terminal
+                    _op=
+                    [ -n "$ntrm_inline" ] && _op=term_run
+                    [ "$MENU" = ntrm ] && [ -z "$ntrm_inline" ] && _op=window_open
                     if [ "$OPENER" ]; then
-                        "$OPENER" "$res"
+                        $_op "$OPENER" "$res"
                     elif exists open; then
-                        open "$res"
+                        $_op open "$res"
                     elif exists xdg-open; then
-                        xdg-open "$res"
+                        $_op xdg-open "$res"
                     else
-                        less -c "$res"
+                        case "$MENU" in
+                            fzf) less -c "$res" ;;
+                            *)   term_run less -c "$res" ;;
+                        esac
                     fi 2>/dev/null
 
                     recent_push "$res"
@@ -1719,10 +3572,10 @@ doit() {
 
             elif [ -d "$res" ]; then
                 if [ "$res" = '..' ]; then
+                    this=$(basename "$PWD")
                     case "$MENU" in
-                        fzf)
-                            this=$(basename "$PWD")
-                            (cd .. && selection_set_selected "$this") ;;
+                        fzf)   (cd .. && selection_set_selected "$this") ;;
+                        ntrm)  cursor_name=$this ;;
                     esac
                 fi
 
@@ -1752,19 +3605,24 @@ doit() {
             wait_user
 
         elif [ -z "$res" ]; then
-            break
+            job_quit_ok && break
+            [ "$MENU" != ntrm ] || nt_alive || break
 
         else
             goto_run "$res"
         fi
 
         update_term_size
-        stty "$stty_origin" # not really usefull
+        [ "$MENU" = fzf ] &&
+            stty "$stty_origin" # not really usefull
     done
 
-    reset_terminal
+    case "$MENU" in
+        fzf)   reset_terminal ;;
+        ntrm)  menu_stop ;; # also gives back stdout, for the pwd below
+    esac
 
-    [ "$USE_STPV" ] &&
+    [ "$USE_STPVIMG" ] &&
         stpvimg --end $ID
 
     rm -rf "$TMP_DIR"
@@ -1795,6 +3653,16 @@ conf_init() {
             cmd_pv_up='preview-up'
             cmd_pv_down='preview-down'
             cmd_refresh=$(force_res_bind .) ;;
+        ntrm)
+            cmd_accept='accept'
+            cmd_parent='lit:..'
+            cmd_sel_up='toggle-up'
+            cmd_sel_down='toggle-down'
+            cmd_sel_all='select-all'
+            cmd_sel_clear='clear-selection'
+            cmd_pv_up='preview-up'
+            cmd_pv_down='preview-down'
+            cmd_refresh='lit:.' ;;
     esac
 
     exists mimeopen && {
@@ -1826,8 +3694,13 @@ conf_init() {
     add_fun shell           'Start a shell here'
     add_fun show_help       'Show help screen'
     add_fun menu            'Open menu'
+    add_fun nav_back        'Back, or the parent folder'
+    add_fun nav_fwd         'Forward, or into the folder'
+    add_fun go_back         'Back'
+    add_fun go_fwd          'Forward'
 
     bind enter      "$cmd_accept"      'Open selected item'
+    # in the grid of ntrm the arrows move in the grid
     bind right      "$cmd_accept"      'Open selected item'
     bind left       "$cmd_parent"      'Go to parent directory'
     bind home       "first"            'Jump to first element'
@@ -1836,11 +3709,34 @@ conf_init() {
     bind shift-down "$cmd_sel_down"    'Mark and move selection down'
     bind ctrl-a     "$cmd_sel_all"     'Select all'
     bind ctrl-g     "$cmd_sel_clear"   'Clear selection'
-    bind alt-up     "$cmd_pv_up"       'Scroll preview up'
-    bind alt-down   "$cmd_pv_down"     'Scroll preview down'
+    case "$MENU" in
+        ntrm)
+            bind alt-up     "$cmd_parent"  'Go to parent directory'
+            bind alt-left   fun  nav_back
+            bind alt-right  fun  nav_fwd
+            bind alt-down   "$cmd_accept"  'Open selected item'
+            bind f10        'popup ctx'    'Menu'
+            bind alt-x      'popup ctx'    'Menu'
+            bind mouse-8    fun  go_back
+            bind mouse-9    fun  go_fwd
+            bind f3         toggle-preview 'Show or hide the preview'
+            bind f8         'popup view'   'View and sort menu'
+            bind ctrl-1     layout-grid    'Grid view'
+            bind ctrl-2     layout-list    'List view'
+            bind ctrl-3     layout-table   'Details view'
+            bind ctrl-l     funq goto
+            bind alt-page-up   "$cmd_pv_up"   'Scroll preview up'
+            bind alt-page-down   "$cmd_pv_down" 'Scroll preview down' ;;
+        *)
+            bind alt-up     "$cmd_pv_up"       'Scroll preview up'
+            bind alt-down   "$cmd_pv_down"     'Scroll preview down'
+            bind ctrl-l     funq goto ;;
+    esac
     bind f5         "$cmd_refresh"     'Refresh'
-    bind f10        fun  menu
-    bind alt-x      fun  menu
+    [ "$MENU" = ntrm ] || {
+        bind f10        fun  menu
+        bind alt-x      fun  menu
+    }
     bind ctrl-n     funq new
     bind ctrl-c     fun  copy
     bind ctrl-x     fun  move
@@ -1848,13 +3744,14 @@ conf_init() {
     bind f2         fun  rename
     bind del        fun  delete
     bind ctrl-f     funq search
-    bind ctrl-l     funq goto
     bind ctrl-h     funq tog_hidden
     bind ctrl-s     fun  shell
     bind ctrl-u     funq unmount_cwd_if_mounted
     bind ctrl-q     "abort" 'Quit'
     bind esc        "abort" 'Quit'
     bind f1         funq show_help
+    [ "$MENU" = ntrm ] &&
+        bind ctrl-t toggle-layout 'Switch between grid and details view'
 
     exists dragon || exists dragon-drop && {
         add_fun dnd 'Drag and drop'
@@ -1875,6 +3772,51 @@ conf_init() {
 }
 
 main() {
+    # the options before everything else
+    SELECT=
+    while :; do
+        case "$1" in
+            --cd|--menu|--select)
+                [ $# -ge 2 ] || {
+                    echo "$1 needs a value" >&2
+                    return 1
+                }
+                case "$1" in
+                    --cd)   CD="$2" ;;
+                    --menu) MENU="$2" ;;
+                    --select) SELECT="$2" ;;
+                esac
+                shift 2 ;;
+            *) break ;;
+        esac
+    done
+    # --select PATH: the folder that holds PATH, with the cursor on it
+    select_name= show_hidden=
+    if [ -n "$SELECT" ]; then
+        SELECT=${SELECT%/}
+        case "$SELECT" in
+            /*) ;;
+            *)  SELECT="$PWD/$SELECT" ;;
+        esac
+        select_name=${SELECT##*/}
+        set -- "${SELECT%/*}/"
+    fi
+    # the bookmarked folders, one a line: the start menu of ntrm lists them
+    if [ "$1" = --bookmarks ]; then
+        conf_init >/dev/null 2>&1
+        printf '%s\n' "$bookmarks" | tr ':' '\n'
+        return 0
+    fi
+    if [ -z "$MENU" ]; then
+        if exists "$ntrm_bin" && "$ntrm_bin" --inside 2>/dev/null; then
+            MENU=ntrm
+        else
+            MENU=fzf
+        fi
+    fi
+    FMZ_MENU="$MENU"
+    export FMZ_MENU
+
     exists dash && PV_SHELL=dash
     case "$MENU" in
         fzf)
@@ -1884,6 +3826,7 @@ main() {
                      "fzf $FZF_MIN_VERSION is required"
                 return 1
             fi ;;
+        ntrm) ;; # checked below, the config can change ntrm_bin
         *)
             echo "Menu '$MENU' is not supported" >&2
             return 1 ;;
@@ -1892,11 +3835,16 @@ main() {
     mkdir -p "$MOUNTS_DIR" "$SYSRUN_DIR"
     conf_init
 
-    case "$1" in
-        --cd)
-            CD="$2"
-            shift 2
-    esac
+    if [ "$MENU" = ntrm ] && ! exists "$ntrm_bin"; then
+        echo "ntrm is not installed ('$ntrm_bin')" >&2
+        return 1
+    fi
+
+    # the shell library of ntrm, for the session
+    if [ "$MENU" = ntrm ] && [ "$1" != --eval ]; then
+        NT_BIN=$ntrm_bin
+        eval "$("$ntrm_bin" shell-lib)"
+    fi
 
     case "$1" in
         --eval)          shift; "$@"   ;;
@@ -1911,7 +3859,7 @@ main() {
                 query=$(basename "$1")
                 cd -- "$d" || return 1
             fi
-            [ ! -t 1 ] && {
+            [ "$MENU" = fzf ] && [ ! -t 1 ] && {
                 if [ -d "$d" ]; then
                     cd ||:
                 fi
@@ -1924,16 +3872,31 @@ main() {
                 return 1
             }
 
+            # stpv previews everywhere. Only a terminal needs stpvimg to draw
+            # images, ntrm draws them itself
             exists stpv && USE_STPV=1
+            [ -n "$USE_STPV" ] && [ "$MENU" = fzf ] && USE_STPVIMG=1
             update_term_size
-            [ -n "$USE_STPV" ] && {
+            [ -n "$USE_STPVIMG" ] && {
                 (cd && stpvimg --listen $ID 2>/dev/null) &
             }
 
             mkdir -p "$TMP_DIR"
-            stty_origin=$(stty -g)
+            case "$MENU" in
+                fzf)
+                    stty_origin=$(stty -g) ;;
+                ntrm)
+                    menu_start || {
+                        echo "Could not start ntrm" >&2
+                        return 1
+                    } ;;
+            esac
             archive_mnt=
             res=.
+            cursor_name=$select_name
+            case "$select_name" in
+                .*) show_hidden=1 ;;
+            esac
             doit "$@"
     esac
 }
