@@ -1048,6 +1048,12 @@ job_start() {
     printf '%s' "$3" > "$_jd/dest"
     printf '%s' "$4" > "$_jd/policy"
     printf '%s' "$5" > "$_jd/extra"
+    # the item under the cursor now, to tell later whether it was moved
+    cp "$TMP_DIR/at" "$_jd/from" 2>/dev/null
+    # an item on its way out is not one to stay on: its row is
+    case "$1" in
+        move|trash|delete|trashdel) rm -f "$TMP_DIR/at" ;;
+    esac
     {
         printf '%s\n' "$3"
         while IFS= read -r _jp; do
@@ -1179,7 +1185,7 @@ job_transfer() {
         esac
         jpid=$!
         if job_wait "$target"; then
-            :
+            printf '%s' "$target" > "$jd/focus"
         else
             job_err "Could not ${jkind} '$name'"
         fi
@@ -1252,7 +1258,11 @@ job_extract() {
         # shellcheck disable=SC2086
         ( mkdir -p "$out" && cd -- "$out" && $x_cmd "$src" ) > /dev/null 2>> "$jd/err" &
         jpid=$!
-        job_wait || job_err "Could not extract '$jtext'"
+        if job_wait; then
+            printf '%s' "$out" > "$jd/focus"
+        else
+            job_err "Could not extract '$jtext'"
+        fi
         rm -f "$jd/cur"
     done < "$jd/items"
 }
@@ -1272,7 +1282,11 @@ job_archive() {
     job_prog "$jtext" -1
     ( xargs -d '\n' "$SELF" --eval "mk$_atype" "$_aname" < "$jd/items" ) > /dev/null 2>> "$jd/err" &
     jpid=$!
-    job_wait || job_err "Could not create '$_aout'"
+    if job_wait; then
+        printf '%s' "$jdest/$_aout" > "$jd/focus"
+    else
+        job_err "Could not create '$_aout'"
+    fi
     rm -f "$jd/cur"
 }
 
@@ -1497,6 +1511,20 @@ job_relevant() {
     esac
     [ -n "$_in_trash" ] && return 1
     grep -Fqx -- "$PWD" "$_jd/dirs" 2>/dev/null
+}
+
+# after job $1: on to what it made, if that is here and the cursor was not
+# moved since it started
+job_place() {
+    _jf=$(cat "$JOB_DIR/$1/focus" 2>/dev/null)
+    [ -n "$_jf" ] && [ "${_jf%/*}" = "${PWD%/}" ] || return 0
+    _jfrom=$(cat "$JOB_DIR/$1/from" 2>/dev/null)
+    _jnow=$(head -n1 "$JOBEV_FILE" 2>/dev/null)
+    [ -n "$_jfrom" ] || return 0
+    [ "${_jnow#./}" = "${_jfrom#./}" ] || return 0
+    _jrest=$(sed 1d "$JOBEV_FILE")
+    printf '%s\n' "${_jf##*/}" > "$JOBEV_FILE"
+    [ -z "$_jrest" ] || printf '%s\n' "$_jrest" >> "$JOBEV_FILE"
 }
 
 # the list again, the cursor and the marks where they were
@@ -2178,6 +2206,7 @@ nt_run_fun() {
         ''|*[!A-Za-z0-9_]*) return 0 ;;
     esac
     printf '%s\n' "$ev_vals" > "$TMP_FILE"
+    printf '%s\n' "${ev_vals##*"$NL"}" > "$TMP_DIR/at"
     printf '$ run_fun %s %s\n' "$1" "$TMP_FILE"
 }
 
@@ -2214,6 +2243,7 @@ nt_answer() {
                     job-done.*)
                         job_relevant "${ev_name#job-done.}" || continue
                         nt_keep_place
+                        job_place "${ev_name#job-done.}"
                         printf '$ job_refresh\n' ;;
                     watch)
                         nt_keep_place
@@ -2330,6 +2360,8 @@ menu_ntrm() {
 $_binds
 EOF
         [ -n "$_delim" ] || _dfield= _vfield=
+        # a cursor= equal to the last one is ignored, so clear it first
+        printf ':: set cursor=\n'
         nt_fmt set base="$PWD" files="$_icons" multi="$_multi" thumbs="$_thumbs" \
                stay=on run=off ansi="$_ansi" prompt="$_prompt" header="$_header" \
                fields="$_delim" label="${_dfield:-1}" value="${_vfield:-1}" \
@@ -2720,6 +2752,8 @@ menu_main_list() {
         ntrm)
             # the selection file holds the index of the item, from 0
             # the name of the folder we came from wins over the saved index
+            # (not a name that has gone: then the row it was on is kept)
+            [ -e "$cursor_name" ] || [ -L "$cursor_name" ] || cursor_name=
             menu_main_list_real              \
                 --nt-focus-file "$selection" \
                 --nt-focus "$cursor_name"    \
@@ -3485,7 +3519,12 @@ selection_file() {
 
 selection_set_selected() {
     doingit || return 0
-    file=$(basename "$1")
+    file=$(basename -- "$1")
+    # ntrm places the cursor by name: rows move as files come and go
+    if [ "$MENU" = ntrm ]; then
+        cursor_name=$file
+        return 0
+    fi
     selection=$(selection_file .)
     n=$(list | remove_ansi         |
             grep -x -m1 -n "$file" |
@@ -3494,6 +3533,11 @@ selection_set_selected() {
     # plus one if show_up; n-1+1=n
     [ -n "$show_up" ] || n=$((n - 1))
     echo "$n" > "$selection"
+}
+
+# the older name, still used by configurations
+preselector_set_selected() {
+    selection_set_selected "$@"
 }
 
 selection_up() {
@@ -3526,6 +3570,7 @@ doit() {
             tmux rename-window "$title"
         }
 
+        [ "$MENU" = ntrm ] && rm -f "$TMP_DIR/at"
         res=$({
                  [ -n "$show_up" ] && echo ..
                  list
@@ -3536,6 +3581,7 @@ doit() {
              } | menu_main_list)
         res=$(check_forced_res "$res")
         cursor_name= cursor_marks=
+        [ "$MENU" = ntrm ] && _from=$PWD
 
         [ "$USE_STPVIMG" ] &&
             stpvimg --clear $ID
@@ -3595,6 +3641,12 @@ doit() {
             # so, we can exit with a command to be executed
             cmd=$(echo "$res" | sed 's/^\$ *//')
             eval "$cmd"
+            # still here and nothing else to go to: stay on the same item
+            if [ "$MENU" = ntrm ] && [ -z "$cursor_name" ] && [ "$PWD" = "$_from" ] &&
+                   [ -f "$TMP_DIR/at" ]; then
+                cursor_name=$(cat "$TMP_DIR/at")
+                cursor_name=${cursor_name#./}
+            fi
 
         elif case "$res" in '>'*) true;; *) false;; esac; then
             # same as above, but show everything
