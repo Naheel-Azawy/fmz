@@ -70,6 +70,7 @@ JOB_DIR="$TMP_DIR/jobs"         # one folder per background job
 JOBEV_FILE="$TMP_DIR/jobev"     # the cursor and marks when a job ended
 LOG_SHOWN=                      # the box with the output is open
 TAB=$(printf '\t')
+ESC=$(printf '\033')
 NL='
 '
 
@@ -150,13 +151,11 @@ force_res_bind() {
 check_forced_res() {
     # must always be called after res=$(menu ...)
     # if $PENDING_FILE is used
-    res="$1"
-    pending_res=$(cat "$PENDING_FILE")
-    if [ -n "$pending_res" ]; then
-        echo "$pending_res"
-        echo > "$PENDING_FILE"
+    if [ -s "$PENDING_FILE" ]; then
+        cat "$PENDING_FILE"
+        : > "$PENDING_FILE"
     else
-        echo "$res"
+        printf '%s\n' "$1"
     fi
 }
 
@@ -1454,7 +1453,7 @@ Replace them, keep both, or skip them?"
     [ "$_pmode" = move ] && rm -f "$OP_FILE"
 }
 
-# drop_files MODE FILE: files dropped; the first line of FILE is the target (a
+# drop_files MODE FILE: files dropped (MODE: copy, move or link); the first line of FILE is the target (a
 # folder, Trash, or nothing for the folder shown), then the paths
 drop_files() {
     _dmode=$1
@@ -1480,6 +1479,16 @@ drop_files() {
                  printf '%s\n' "$_df"
              done)
     [ -n "$_dlist" ] || return 0
+    if [ "$_dmode" = link ]; then
+        printf '%s\n' "$_dlist" | while IFS= read -r _df; do
+            if [ -e "$_dt/${_df##*/}" ] || [ -L "$_dt/${_df##*/}" ]; then
+                notify "${_df##*/} already exists there"
+            else
+                ln -s -- "$_df" "$_dt/${_df##*/}"
+            fi
+        done
+        return 0
+    fi
     job_paste "$_dmode" "$_dlist" "$_dtarget"
 }
 
@@ -1871,12 +1880,26 @@ sync_progress() {
 
 # others
 
+# nt_let_go [INSIDE]: nothing of the window looks at a device any more. With
+# INSIDE it was showing one of its folders, which it stops watching too
+nt_let_go() {
+    [ "$MENU" = ntrm ] || return 0
+    if [ "$1" ]; then
+        nt_watch ''
+        nt_send set preview= base=/
+    else
+        nt_send set preview=
+    fi
+    sleep .1
+}
+
 unmount_cwd_if_mounted() {
     cwd="$PWD"
     dev=$(findmnt -T . -no source)
     fst=$(findmnt -T . -no fstype)
     root=$(findmnt -T . -no target)
     cd ||:
+    nt_let_go 1
     reset_terminal
 
     {
@@ -1891,6 +1914,7 @@ unmount_cwd_if_mounted() {
                 fi ;;
         esac
     } 2>&1 || cd "$cwd" ||:
+    [ "$MENU" != ntrm ] || side_send
 }
 
 mount_monitor() {
@@ -1938,14 +1962,23 @@ mount_monitor() {
 
 # VALUE as a quoted word; a newline is written as \n, which dialogs turn back
 nt_q() {
-    case "$1" in
-        *[\\\"]*|*"$NL"*)
-            printf '"'
-            printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
-                awk 'NR > 1 { printf "\\\\n" } { printf "%s", $0 }'
-            printf '"' ;;
-        *)  printf '"%s"' "$1" ;;
-    esac
+    _q=$1
+    _qo=
+    while :; do
+        case "$_q" in
+            *[\\\"$NL]*)
+                _qh=${_q%%[\\\"$NL]*}
+                _q=${_q#"$_qh"}
+                case "$_q" in
+                    "$NL"*) _qo="$_qo$_qh"'\\n' ;;
+                    \\*)    _qo="$_qo$_qh"'\\' ;;
+                    *)      _qo="$_qo$_qh"'\"' ;;
+                esac
+                _q=${_q#?} ;;
+            *) break ;;
+        esac
+    done
+    printf '"%s"' "$_qo$_q"
 }
 
 # nt_fmt NAME WORD|KEY=VALUE...: a command line
@@ -1992,25 +2025,33 @@ nt_dialog() {
     return 1
 }
 
-# nt_pick [--title T] [--free] [--wide] < LINES: prints the chosen line, or
-# with --free what was typed
+# nt_pick [--title T] [--text T] [--free] [--wide] [--key KEY WORD] < LINES:
+# prints the chosen line, or with --free what was typed. KEY chooses as well,
+# and puts WORD before the line
 nt_pick() {
-    _pt= _pf= _pw=
+    _pt= _pf= _pw= _px= _pk= _pkw=
     while [ $# -gt 0 ]; do
         case "$1" in
             --title) _pt=$2; shift ;;
             --free)  _pf=' free=on' ;;
+            --typed) _pf=' free=typed' ;;
             --wide)  _pw=' wide=on' ;;
+            --text)  _px=" text=$(nt_q "$2")"; shift ;;
+            --key)   _pk=$2; _pkw=$3; shift 2 ;;
         esac
         shift
     done
     awk 'length($0) > 0' |
-        nt_block "ask pick kind=pick title=$(nt_q "$_pt")$_pf$_pw" >&3
+        nt_block "ask pick kind=pick title=$(nt_q "$_pt")$_px$_pf$_pw${_pk:+ keys=$_pk}" >&3
     while nt_event <&4; do
         case "$ev" in
             answer)
                 [ "$ev_id" = pick ] || continue
-                [ "$ev_button" = ok ] && printf '%s\n' "$ev_vals"
+                case "$ev_button" in
+                    ok) printf '%s\n' "$ev_vals" ;;
+                    cancel) ;;
+                    "$_pk") printf '%s %s\n' "$_pkw" "$ev_vals" ;;
+                esac
                 return 0 ;;
             cancel) job_cancel "$ev_id" ;;
             closed) return 1 ;;
@@ -2144,8 +2185,13 @@ menu_start() {
         set -- --window --title="$NAME" --class="$NAME" --float=off --solid \
             --unfocus=keep --size="${ntrm_dims:-1100x700}"
     fi
+    # ntrm stays for the whole session: it must not keep the folder we were
+    # started in busy, or a device there could not be unmounted
+    _msd=$PWD
+    cd /
     # shellcheck disable=SC2086
     nt_start "$@" $ntrm_opts || return 1
+    cd -- "$_msd" 2>/dev/null ||:
 
     # the background jobs report to the window through its second input
     FMZ_JOB_DIR=$JOB_DIR FMZ_JOB_AUX=$NT_AUX
@@ -2169,7 +2215,8 @@ menu_stop() {
 
 # the folder the view shows: ntrm tells when it changes
 nt_watch() {
-    _wo=$(cat "$TMP_DIR/watch" 2>/dev/null)
+    _wo=
+    [ ! -e "$TMP_DIR/watch" ] || IFS= read -r _wo < "$TMP_DIR/watch" ||:
     [ "$_wo" = "$1" ] && return 0
     [ -n "$_wo" ] && nt_send unwatch "$_wo"
     [ -n "$1" ] && nt_send watch "$1"
@@ -2266,7 +2313,7 @@ nt_answer() {
             drop)
                 printf '%s\n%s\n' "$ev_target" "$ev_vals" > "$TMP_FILE"
                 printf '$ drop_files %s %s\n' \
-                       "$([ "$ev_action" = move ] && echo move || echo copy)" "$TMP_FILE"
+                       "$(case "$ev_action" in move|link) echo "$ev_action" ;; *) echo copy ;; esac)" "$TMP_FILE"
                 return 0 ;;
             cancel) job_cancel "$ev_id" ;;
             closed) return 1 ;;
@@ -2344,10 +2391,30 @@ menu_ntrm() {
 
     _cursor=$_index
     [ -n "$_focus" ] && _cursor="value:$_focus"
+    # the keys of the file list are the same in every folder: sent once
+    _bsent=
+    if [ -n "$_main" ] && [ "$_binds" = "$main_bindings" ]; then
+        [ -e "$TMP_DIR/binds-main" ] && _bsent=1
+        : > "$TMP_DIR/binds-main"
+    elif [ -e "$TMP_DIR/binds-main" ]; then
+        rm -f "$TMP_DIR/binds-main"
+    fi
+    # The list is read before anything is sent: what is on screen changes once
+    if [ -n "$_noempty" ]; then
+        _items=$(awk 'length($0) > 0')
+    else
+        _items=$(cat)
+    fi
+    # what takes time and can come after the list
+    _later=
+    if [ "$_status_right" = @later ]; then
+        _later=1
+        _status_right=
+    fi
     {
-        printf ':: unbind all\n'
         hist_state
-        while IFS="$TAB" read -r _k _c _w; do
+        [ -n "$_bsent" ] || printf ':: unbind all\n'
+        [ -n "$_bsent" ] || while IFS="$TAB" read -r _k _c _w; do
             [ -n "$_k" ] || continue
             case "$_c" in
                 fun:*)  nt_fmt bind "$_k" emit "fun.${_c#fun:}" ;;
@@ -2368,10 +2435,11 @@ EOF
                columns="$_columns" group="$_group" query="$_query" cursor="$_cursor"
         if [ -n "$_chrome" ]; then
             nt_fmt set path="${_path:-$PWD}" path-home="$HOME" side-active="${_side:-$PWD}" \
-                   status='Items: %n%?m{, selected: %m}' status-right="$_status_right" \
+                   status='Items: %n%?m{, selected: %m}' \
                    empty="${_empty:-Folder is empty}" empty-icon="${_empty_icon:-folder-symbolic}" \
                    empty-filtered='Nothing matches' menu="${_nt_menu:-ctx}" \
                    menu-empty="$_nt_menu_empty"
+            [ -n "$_later" ] || nt_fmt set status-right="$_status_right"
         else
             nt_fmt set path= status= status-right= empty='Nothing found' \
                    empty-icon=edit-find-symbolic menu= menu-empty=
@@ -2387,15 +2455,15 @@ EOF
         fi
         # one name per place: sent again for the same place, the view
         # keeps its scroll position
-        _list=$(printf '%s|%s|%s|%s|%s' "$PWD" "$_prompt" "$_icons" "$_delim" "$_chrome" | tr '\n\r' '  ')
-        if [ -n "$_noempty" ]; then
-            awk 'length($0) > 0'
-        else
-            cat
-        fi | nt_block "items list=$(nt_q "$_list")"
+        _list="$PWD|$_prompt|$_icons|$_delim|$_chrome"
+        # as nt_block does, without a process
+        printf ':: items list=%s <<%s\n' "$(nt_q "$_list")" "$NT_SENT"
+        [ -z "$_items" ] || printf '%s\n' "$_items"
+        printf '%s\n' "$NT_SENT"
         [ -n "$_marks" ] && printf '%s\n' "$_marks" | nt_block mark
     } >&3
     nt_watch "$_watch"
+    [ -z "$_later" ] || nt_send set status-right="$(status_right)"
     nt_answer
 }
 
@@ -2538,13 +2606,11 @@ win_event() {
                 cd -- "$_ca" ||:
             else
                 goto_run "$_ca"
-                side_send
             fi ;;
         toast:undo:*)
             job_undo "${_ca#undo:}" ;;
         side-eject:*)
-            goto_run "UNMOUNT $_ca"
-            side_send ;;
+            goto_run "UNMOUNT $_ca" ;;
     esac
 }
 
@@ -2670,7 +2736,14 @@ menu_goto() {
                 --preview-window='bottom:1%' \
                 --prompt='Go to> ' ;;
         ntrm)
-            _gt=$(nt_pick --title "Go to" --free --wide)
+            _gt=$(nt_pick --title "Go to" --text "Ctrl+U unmounts a device" \
+                          --free --wide --key ctrl-u UNMOUNT)
+            case "$_gt" in
+                "UNMOUNT $MOUNTED"*) ;;
+                UNMOUNT*)
+                    notify "Not a mounted device"
+                    _gt= ;;
+            esac
             case "$_gt" in
                 '~'|'~/'*) _gt="$HOME${_gt#?}" ;;
             esac
@@ -2727,10 +2800,10 @@ menu_main_list_real() {
                 --preview-window "$PV_WIN"          \
                 --preview "$(pv_argv preview_path)" \
                 --nt-chrome                         \
-                --nt-status-right "$(status_right)" \
+                --nt-status-right @later            \
                 --query "$query"                    \
                 --print-query                       \
-                "$@" | tail -n1 ;;
+                "$@" ;;
     esac
 }
 
@@ -3097,26 +3170,37 @@ mkfile() {
 }
 
 new() {
-    res=$(printf 'Folder\nFile' | menu_interface --prompt "New> ")
+    if [ "$MENU" = ntrm ]; then
+        res=$(printf 'Folder\nFile\n' |
+                  nt_pick --title "New" --typed --text \
+                          "Or type a name: with an extension it is a file, else a folder")
+    else
+        res=$(printf 'Folder\nFile' | menu_interface --prompt "New> ")
+    fi
     [ "$MENU" = ntrm ] && [ -z "$res" ] && return 0
     case "$res" in
         'Folder') mkfolder ;;
         'File')   mkfile   ;;
         *) # if not specified, take a guess
             name="$res"
+            [ -n "$name" ] || return 0
             if [ -e "$name" ]; then
-                echo "$name already exists"
+                notify "$name already exists"
                 return
             fi
 
-            if echo "$name" | grep -q '..*\...*'; then
-                # something with an extension, likely a file
-                touch "$name"
-                selection_set_selected "$name"
-            else
-                mkdir -p "$name"
-                cd -- "$name" || return 1
-            fi
+            case "${name##*/}" in
+                ?*.?*)
+                    # something with an extension, likely a file
+                    case "$name" in
+                        */*) mkdir -p -- "${name%/*}" ;;
+                    esac
+                    touch -- "$name"
+                    selection_set_selected "$name" ;;
+                *)
+                    mkdir -p -- "$name"
+                    cd -- "$name" || return 1 ;;
+            esac
     esac
 }
 
@@ -3204,6 +3288,7 @@ goto_run() {
                 esac
             fi
             [ "$inside" ] && { cd ||:; }
+            nt_let_go "$inside"
             run sync_progress
             devs_unmount "$line" || {
                 err "Failed unmounting${mp:+ from $mp}"
@@ -3229,6 +3314,8 @@ goto_run() {
             res=$PWD ;;
     esac
 
+    # a device came or went
+    [ "$confirm" ] && [ "$MENU" = ntrm ] && side_send
     [ "$confirm" ] && wait_user
 
     [ -d "$res" ] || res="$PWD"
@@ -3301,8 +3388,10 @@ sort_by_size() {
 # are only safe in a folder where no name holds such a code itself
 nt_colorable() {
     [ -d "$1" ] || return 0
-    [ -z "$(find "$1/" -maxdepth 1 -name "*$(printf '\033')*" 2>/dev/null |
-            head -n 1)" ]
+    for _nc in "$1"/*"$ESC"* "$1"/.*"$ESC"*; do
+        if [ -e "$_nc" ] || [ -L "$_nc" ]; then return 1; fi
+    done
+    return 0
 }
 
 list() {
@@ -3324,22 +3413,27 @@ list() {
     elif [ -f "$SORT_FILE" ]
     then sort=$(cat "$SORT_FILE")
     fi
-    # make sure nothing nasty is in the sort file
-    sort_opts='none|size|time|version|extension|width'
-    sort=$(echo "$sort" |
-               sed -rn 's/^(reverse )?(name|'$sort_opts')$/\1\n\2/p')
-    sort_reverse=$(echo "$sort" | head -n1 | xargs)
-    sort=$(echo "$sort" | tail -n1 | xargs)
+    # nothing but the words below is taken from the sort file
+    sort_reverse=
+    case "$sort" in
+        'reverse '*) sort_reverse=reverse; sort=${sort#reverse } ;;
+    esac
     case "$sort" in
         name) ;; # already sorted by name
         none|size|time|version|extension|width)
             lsopts="$lsopts --sort=$sort" ;;
+        *)  sort_reverse= ;;
     esac
     [ "$sort_reverse" = reverse ] &&
         lsopts="$lsopts --reverse"
 
     # A name with a line break would be listed as several names, and acting
     # on one of them could hit another file: such names are left out
+    if [ "$MENU" = ntrm ] && [ "$sort" != none ]; then
+        # shellcheck disable=SC2086
+        command ls $lsopts --ignore="*$NL*" "$@"
+        return
+    fi
     # shellcheck disable=SC2086
     res=$(command ls $lsopts --ignore="*$NL*" "$@")
     if [ "$res" ] && [ "$sort" = none ]; then
@@ -3360,7 +3454,8 @@ list() {
             END { for (i = 1; i <= n; i++) print rest[i] }')
     fi
     if [ "$res" ]; then
-        echo "$res"
+        # (echo would change names with a backslash)
+        printf '%s\n' "$res"
     elif [ "$MENU" != ntrm ]; then
         echo "$EMPTY"
     fi
@@ -3431,23 +3526,18 @@ application/javascript|application/x-shellscript|application/x-sh)
     esac
 }
 
-# the preview of ntrm: run by the window itself, without a shell
+# the preview of ntrm: run by the window itself, without a shell. ntrm shows
+# the first line, what ls tells about the item, above the text or the image
 preview_path() {
     [ -e "$1" ] || [ -L "$1" ] || return 0
-    exists stpv && USE_STPV=1
-    _pb=$(
-        if [ -d "$1" ]; then
-            MENU=ntrm list "$1"
-        elif [ "$USE_STPV" = 1 ]; then
-            stpv "$1"
-        else
-            preview_file "$1"
-        fi)
-    case "$_pb" in
-        '@@image '*) ;;
-        *) stat --printf '%A  %U:%G\n%s bytes, %.16y\n\n' -- "$1" ;;
-    esac
-    printf '%s\n' "$_pb"
+    printf '@@info %s\n' "$(command ls -lhdq -- "$1")"
+    if [ -d "$1" ]; then
+        MENU=ntrm list "$1"
+    elif exists stpv; then
+        stpv "$1"
+    else
+        preview_file "$1"
+    fi
 }
 
 trash_preview_path() {
@@ -3456,8 +3546,8 @@ trash_preview_path() {
 
 # the argument vector ntrm runs to preview an item, "{}"
 pv_argv() {
-    _pa=$(printf '%s' "$SELF" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
-    printf '"%s" --menu ntrm --eval %s {}' "$_pa" "$1"
+    nt_q "$SELF"
+    printf ' --menu ntrm --eval %s {}' "$1"
 }
 
 pv_cmd() {
@@ -3478,6 +3568,24 @@ pv_cmd() {
             fi ;;
     esac
     echo "$cmd"
+}
+
+# tmux_title [FOLDER]: names the tmux window after it; without, tmux names it
+# after the program again. tmux is asked in the background and only for changes
+tmux_named= tmux_job=
+tmux_title() {
+    [ "$TMUX" ] || return 0
+    [ "$1" = "$tmux_named" ] && return 0
+    [ -z "$tmux_job" ] || wait "$tmux_job"
+    tmux_job=
+    tmux_named=$1
+    if [ -n "$1" ]; then
+        _tt=${1##*/}
+        tmux set automatic-rename off \; rename-window "${_tt:-/}" > /dev/null 2>&1 &
+        tmux_job=$!
+    else
+        tmux set automatic-rename on
+    fi
 }
 
 update_term_size() {
@@ -3513,8 +3621,12 @@ update_term_size() {
 }
 
 selection_file() {
-    sum=$(realpath -- "$1" | cksum | cut -d ' ' -f1)
-    echo "${LAST_FILE}${sum}"
+    case "$1" in
+        .) sum=$(pwd -P) ;;
+        *) sum=$(realpath -- "$1") ;;
+    esac
+    sum=$(printf '%s\n' "$sum" | cksum)
+    echo "${LAST_FILE}${sum%% *}"
 }
 
 selection_set_selected() {
@@ -3564,13 +3676,9 @@ doit() {
         hist_track
         selection=$(selection_file .)
 
-        [ "$TMUX" ] && {
-            title=$(basename "$(realpath .)")
-            tmux set automatic-rename off
-            tmux rename-window "$title"
-        }
+        tmux_title "$(pwd -P)"
 
-        [ "$MENU" = ntrm ] && rm -f "$TMP_DIR/at"
+        [ "$MENU" = ntrm ] && [ -e "$TMP_DIR/at" ] && rm -f "$TMP_DIR/at"
         res=$({
                  [ -n "$show_up" ] && echo ..
                  list
@@ -3595,7 +3703,7 @@ doit() {
                         cd -- "$archive_mnt" || return 1
                     }
                 else
-                    [ "$TMUX" ] && tmux set automatic-rename on
+                    tmux_title
                     # inside ntrm the opener may want the terminal
                     _op=
                     [ -n "$ntrm_inline" ] && _op=term_run
@@ -3680,7 +3788,7 @@ doit() {
     rm -rf "$TMP_DIR"
     fzf_opts_clear
 
-    [ "$TMUX" ] && tmux set automatic-rename on
+    tmux_title
 
     if [ -f "$CD" ]; then
         pwd > "$CD"

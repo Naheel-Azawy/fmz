@@ -44,12 +44,17 @@ Having one of those is not a must, they only unlock new superpowers.
 #+end_src
 
 ** Shell integration
+Goes to the last folder on exit. While fmz runs the shell waits in =/=, so that a
+device the shell was on can be unmounted.
 - sh
   #+begin_src shell-script
     fmz() {
-        tmp=$(mktemp)
-        command fmz --cd "$tmp" "$@"
+        tmp=$(mktemp) || return 1
+        was=$PWD old=$OLDPWD
+        cd /
+        (cd "$was" && command fmz --cd "$tmp" "$@")
         res=$(tail -n 1 "$tmp")
+        cd "$was" 2>/dev/null && OLDPWD=$old
         if [ -d "$res" ] && [ "$res" != "$PWD" ]; then
             echo cd "$res"
             cd "$res" || return 1
@@ -62,8 +67,11 @@ Having one of those is not a must, they only unlock new superpowers.
   #+begin_src shell-script
     function fmz
     set tmp (mktemp)
-    command fmz --cd $tmp $argv
+    set was $PWD
+    builtin cd /
+    sh -c 'cd "$1" && shift && fmz --cd "$@"' sh $was $tmp $argv
     set res (tail -n 1 $tmp)
+    builtin cd $was 2>/dev/null
     if test -d "$res" && test "$res" != "$PWD"
        echo cd $res
        cd $res || return 1
