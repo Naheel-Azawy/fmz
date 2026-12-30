@@ -1,11 +1,14 @@
 * FMZ
-File manager in a fuzzy finder.
+File manager in a fuzzy finder, or in a window.
+
+Files are listed by [[https://github.com/junegunn/fzf][fzf]] in a terminal or by ntrm in a window. Both do the same things with the same keys.
+Inside an ntrm terminal ntrm is used, anywhere else fzf; =--menu fzf=, =--menu ntrm= or =FMZ_MENU= choose.
 
 [[./vid/2021-04-03-tiny.gif]]
 [[./vid/fmz-2021-04-03_05.16.10.mp4]]
 
 ** Dependencies
-core utils and [[https://github.com/junegunn/fzf][fzf]].
+core utils, and fzf (0.38 or later) or ntrm.
 
 ** Features
 - Pure POSIX
@@ -23,20 +26,18 @@ core utils and [[https://github.com/junegunn/fzf][fzf]].
 ** Optional dependencies/features
 Having one of those is not a must, they only unlock new superpowers.
 
-| Dependency         | Superpower                       |
-|--------------------+----------------------------------|
-| [[https://github.com/Naheel-Azawy/stpv][stpv]]               | better previews with images      |
-| [[https://github.com/Naheel-Azawy/cp-p][cp-p]]               | show progress of cp and mv       |
-| [[https://github.com/cybernoid/archivemount][archivemount]] ([[https://aur.archlinux.org/packages/archivemount/][AUR]]) | browse archives seamlessly       |
-| xclip              | copy file names to X clipboard   |
-| [[https://github.com/mwh/dragon][dragon]]             | drag and drop                    |
-| [[https://github.com/sharkdp/fd][fd]]                 | better find                      |
-| perl-file-mimeinfo | XDG open with                    |
-| udisks2            | mount and unmount devices        |
-| [[https://github.com/phatina/simple-mtpfs/][simple-mtpfs]] ([[https://aur.archlinux.org/packages/simple-mtpfs/][AUR]]) | mount and unmount MTP devices    |
-| gio                | mount and unmount gvfs devices   |
-| dunst              | actions with mount notifications |
-| vidir (moreutils)  | bulk rename in a directory       |
+| Dependency         | Superpower                                |
+|--------------------+-------------------------------------------|
+| [[https://github.com/Naheel-Azawy/stpv][stpv]]               | better previews with images               |
+| [[https://github.com/cybernoid/archivemount][archivemount]] ([[https://aur.archlinux.org/packages/archivemount/][AUR]]) | browse archives seamlessly                |
+| xclip              | copy file names to X clipboard            |
+| [[https://github.com/mwh/dragon][dragon]]             | drag and drop                             |
+| [[https://github.com/sharkdp/fd][fd]]                 | better find                               |
+| udisks2            | mount and unmount devices                 |
+| [[https://github.com/phatina/simple-mtpfs/][simple-mtpfs]] ([[https://aur.archlinux.org/packages/simple-mtpfs/][AUR]]) | mount and unmount MTP devices             |
+| gio                | open with, mount and unmount gvfs devices |
+| dunst              | actions with mount notifications          |
+| vidir (moreutils)  | bulk rename in a directory                |
 
 ** Installation
 #+begin_src shell-script
@@ -66,42 +67,65 @@ device the shell was on can be unmounted.
 - fish
   #+begin_src shell-script
     function fmz
-    set tmp (mktemp)
-    set was $PWD
-    builtin cd /
-    sh -c 'cd "$1" && shift && fmz --cd "$@"' sh $was $tmp $argv
-    set res (tail -n 1 $tmp)
-    builtin cd $was 2>/dev/null
-    if test -d "$res" && test "$res" != "$PWD"
-       echo cd $res
-       cd $res || return 1
-       end
-       rm $tmp
-       end
+        set tmp (mktemp)
+        set was $PWD
+        builtin cd /
+        sh -c 'cd "$1" && shift && fmz --cd "$@"' sh $was $tmp $argv
+        set res (tail -n 1 $tmp)
+        builtin cd $was 2>/dev/null
+        if test -d "$res" && test "$res" != "$PWD"
+            echo cd $res
+            cd $res || return 1
+        end
+        rm $tmp
+    end
   #+end_src
 
 ** Default bindings
-In general, [[https://en.wikipedia.org/wiki/IBM_Common_User_Access][CUA]]-like bindings where used, M-x for menu, and F1 to show all bindings.
+In general, [[https://en.wikipedia.org/wiki/IBM_Common_User_Access][CUA]]-like bindings where used. F1 shows all of them.
+
+| Key                       | Action                                          |
+|---------------------------+-------------------------------------------------|
+| Enter, Right              | open                                            |
+| Alt-Up, Left              | parent folder (in a grid Left moves)            |
+| Alt-Left, Alt-Right       | back, forward                                   |
+| Alt-x, F10                | menu                                            |
+| F8                        | view and sort menu                              |
+| Alt-n, Alt-s, Alt-d       | sort by name, size, date; again to reverse      |
+| Alt-r                     | reverse the order                               |
+| Ctrl-c, Ctrl-x, Ctrl-v    | copy, cut, paste                                |
+| Del, Ctrl-z               | delete or trash, take back from the trash       |
+| Ctrl-n, F2                | new, rename                                     |
+| Ctrl-l, Ctrl-f            | go to, search below                             |
+| Ctrl-h, Ctrl-s, Ctrl-u    | hidden files, shell here, unmount               |
+| F3, F5                    | preview, refresh                                |
+| Shift-Up, Shift-Down      | mark                                            |
+| Ctrl-1, Ctrl-2, Ctrl-3    | grid, list, details (ntrm)                      |
+| Alt-j, Alt-k              | scroll the preview (fzf)                        |
+
+Typing filters. Text that matches nothing is, after Enter, a path to go to, a command to run (=$ make=) or one
+whose output to show (=> make=).
 
 ** Configuration
 Config file is just a shell script that gets sourced in fmz. So be sure not to have the setuid bit set on fmz.
 Key symbols are as defined by fzf (check ~man fzf~).
-You can bind fzf actions, functions (using ~fun~), or quick functions that does not need ~f~ and ~fx~ (using ~funq~).
+You can bind fzf actions or functions (using ~fun~). In a function ~$f~ is the first selected path and ~$fx~ all of them, one a line.
+Functions talk to the user through ~menu_ask~, ~menu_pick~, ~menu_prompt~, ~menu_text~, ~menu_notify~ and ~menu_run~, which work the
+same in fzf and ntrm; they are described in the section "the menu" of the script.
 Example config file (~/.config/fmzrc.sh):
 
 #+begin_src shell-script
   # basic bindings
   bind alt-w  fun  copy
   bind ctrl-w fun  move
-  bind ctrl-y funq paste
+  bind ctrl-y fun  paste
   bind ctrl-c      abort
 
   # add a function to menu and bind it
   add_fun myless 'Less a file'
   bind ctrl-p fun myless
   myless() {
-      tput rmcup
-      less "$f"
+      menu_run less "$f"
   }
 
   # bookmarks
@@ -130,6 +154,11 @@ Nothing is written in the folder itself: the choices are single words in a copy 
 - The first one found counts: the choice kept for the folder, a =.sort-by= file in the folder itself (only read), the default.
 - "Use this view for all folders" makes the current one the default. "Reset the view of this folder" forgets its own.
 - Renaming or moving a folder in fmz takes its choices along. Folders that are gone are forgotten after a while.
+
+** Structure
+All that depends on the menu program is behind the ~menu_*~ functions. Each calls the function with the same name and the prefix
+of the program, ~fzf_*~ or ~ntrm_*~. Another program needs those functions, about 25 short ones, and nothing else.
+=make check= runs the tests (tmux and fzf are needed for those of the terminal).
 
 ** Mount monitor
 #+begin_src shell-script

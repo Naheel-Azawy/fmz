@@ -12,4 +12,7 @@ uninstall:
 	rm -f $(BIN_PREFIX)/fmz
 	rm -f $(APP_PREFIX)/fmz.desktop
 
-.PHONY: install uninstall
+check:
+	tests/run.sh
+
+.PHONY: install uninstall check
