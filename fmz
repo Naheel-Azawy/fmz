@@ -56,7 +56,10 @@ CFG_FILE="$CFG_DIR/${NAME}rc.sh"
 TRASH_MAIN=${XDG_DATA_HOME:-"$HOME/.local/share"}/Trash
 OP_FILE="$SYSRUN_DIR/op"
 HIDDEN_FILE="$SYSRUN_DIR/hidden"
-SORT_FILE="$SYSRUN_DIR/sort"
+case "$XDG_STATE_HOME" in
+    /*) VIEW_DIR="$XDG_STATE_HOME/$NAME" ;;
+    *)  VIEW_DIR="$HOME/.local/state/$NAME" ;;
+esac
 RECENT_FILE="$SYSRUN_DIR/recent"
 TMP_DIR="$SYSRUN_DIR/session-$ID"
 TMP_FILE="$TMP_DIR/tmp"
@@ -105,7 +108,7 @@ funs=""
 
 # ntrm only
 ntrm_bin="${FMZ_NTRM:-ntrm}"    # the ntrm program to run
-ntrm_layout=                 # first layout: grid, list or table. ctrl-1/2/3 switch
+ntrm_layout=                 # layout of folders without their own: grid, list or table
 ntrm_dims=                   # window size, like 1100x700 (not used inside ntrm)
 ntrm_window=                 # set to 1 for a window even inside an ntrm terminal
 ntrm_opts=                   # more options of ntrm, like --transparent
@@ -689,12 +692,15 @@ trash_menus() {
         echo -
         view_items
     } | nt_block 'menu trash-empty' >&3
+    view_items | nt_block 'menu view' >&3
     printf ':: tool tool.trash-empty icon=user-trash-symbolic side=end tip="Empty the Trash"\n' >&3
 }
 
 trash_view() {
-    trash_menus
     _in_trash=1
+    trash_menus
+    # ntrm sorts the trash: its columns are not those of `ls'
+    printf ':: set sort=none\n' >&3
     _nt_menu=trash
     while :; do
         _tv=$(trash_items | menu_ntrm                               \
@@ -712,6 +718,13 @@ trash_view() {
                   --nt-bind "ctrl-1${TAB}layout-grid"               \
                   --nt-bind "ctrl-2${TAB}layout-list"               \
                   --nt-bind "ctrl-3${TAB}layout-table"              \
+                  --nt-bind "ctrl-t${TAB}toggle-layout"             \
+                  --nt-bind "f3${TAB}toggle-preview"                \
+                  --nt-bind "f8${TAB}popup view"                    \
+                  --nt-bind "alt-n${TAB}sort Name"                  \
+                  --nt-bind "alt-s${TAB}sort Size:desc"                  \
+                  --nt-bind "alt-d${TAB}sort Deleted:desc"               \
+                  --nt-bind "alt-r${TAB}sort-reverse"               \
                   --nt-empty "Trash is empty" user-trash-symbolic   \
                   --nt-bind "esc${TAB}abort"                        \
                   --nt-bind "alt-left${TAB}abort"                   \
@@ -739,6 +752,7 @@ trash_view() {
     _in_trash=
     _nt_menu=
     printf ':: tool tool.trash-empty remove\n' >&3
+    win_menus
 }
 
 trash_menu() {
@@ -1185,6 +1199,7 @@ job_transfer() {
         jpid=$!
         if job_wait "$target"; then
             printf '%s' "$target" > "$jd/focus"
+            [ "$jkind:$mode" = move:new ] && view_moved "$src" "$target"
         else
             job_err "Could not ${jkind} '$name'"
         fi
@@ -2298,6 +2313,13 @@ nt_answer() {
                     *) continue ;;
                 esac
                 return 0 ;;
+            layout)
+                # shown already, only to be kept
+                view_set_layout "$ev_name" ;;
+            sort)
+                nt_keep_place
+                nt_own "sort:${ev_name%:desc}"
+                return 0 ;;
             changed)
                 # ask where the cursor and the marks are, then list again.
                 # Not while a job is busy: its end does it
@@ -2453,11 +2475,24 @@ EOF
         else
             nt_fmt set preview=
         fi
+        # fmz keeps the layout of each folder, and sorts the main list itself
+        view_here
+        view_load "$_vh"
+        _vc=
+        _vp=layout
+        if [ -n "$_chrome" ] && [ -z "$_in_trash" ]; then
+            _vp=layout,sort
+            view_column "$view_sort"
+        elif [ -z "$_in_trash" ]; then
+            _vc=none
+        fi
+        nt_fmt set report="$_vp"
         # one name per place: sent again for the same place, the view
         # keeps its scroll position
         _list="$PWD|$_prompt|$_icons|$_delim|$_chrome"
         # as nt_block does, without a process
-        printf ':: items list=%s <<%s\n' "$(nt_q "$_list")" "$NT_SENT"
+        printf ':: items list=%s layout=%s%s <<%s\n' "$(nt_q "$_list")" \
+               "$view_layout" "${_vc:+ sort=$_vc}" "$NT_SENT"
         [ -z "$_items" ] || printf '%s\n' "$_items"
         printf '%s\n' "$NT_SENT"
         [ -n "$_marks" ] && printf '%s\n' "$_marks" | nt_block mark
@@ -2536,12 +2571,16 @@ view_items() {
     _e layout-list   'List'                      'do=layout-list key=Ctrl+2'
     _e layout-table  'Details'                   'do=layout-table key=Ctrl+3'
     echo -
-    _e s0 'Sort as listed'            'do="sort none"'
-    _e s1 'Sort by name'              'do="sort Name"'
-    _e s2 'Sort by size'              'do="sort Size"'
-    _e s3 'Sort by modification time' 'do="sort Modified"'
-    _e s4 'Sort by type'              'do="sort Type"'
-    _e sr 'Reverse order'             'do=sort-reverse'
+    _e s1 'Sort by name'              'do="sort Name" key=Alt+N'
+    # fmz starts with the largest by itself, in the trash ntrm sorts
+    _e s2 'Sort by size'              "do=\"sort Size${_in_trash:+:desc}\" key=Alt+S"
+    if [ -n "$_in_trash" ]; then
+        _e s3 'Sort by deletion time' 'do="sort Deleted:desc" key=Alt+D'
+    else
+        _e s3 'Sort by modification time' 'do="sort Modified" key=Alt+D'
+        _e s4 'Sort by type'              'do="sort Type"'
+    fi
+    _e sr 'Reverse order'             'do=sort-reverse key=Alt+R'
     echo -
     _e zi 'Zoom in'    'do=zoom-in key=Ctrl++'
     _e zo 'Zoom out'   'do=zoom-out key=Ctrl+-'
@@ -2555,6 +2594,9 @@ win_menus() {
     [ -f "$HIDDEN_FILE" ] && _h=' checked=on'
     {
         view_items
+        echo -
+        _e fun.view_default 'Use this view for all folders'
+        _e fun.view_reset   'Reset the view of this folder'
         echo -
         _e fun.tog_hidden 'Show hidden files' "key=Ctrl+H$_h"
         _e fun.show_help  'Help'              'key=F1'
@@ -2574,8 +2616,6 @@ win_init() {
         printf ':: tool tool.search side=end icon=system-search-symbolic do=toggle-search tip="Filter (or just type)"\n'
         printf ':: tool tool.preview side=end icon=view-dual-symbolic do=toggle-preview tip="Preview (F3)"\n'
         printf ':: tool tool.view side=end icon=view-more-symbolic menu=view tip="View and sort (F8)"\n'
-        # the default layout; what the user chose last time wins over it
-        nt_fmt set layout="${ntrm_layout:-grid}"
         nt_fmt set remember="$NAME"
     } >&3
     win_menus
@@ -2607,6 +2647,9 @@ win_event() {
             else
                 goto_run "$_ca"
             fi ;;
+        sort:*)
+            view_sort_by "$_ca"
+            job_refresh ;;
         toast:undo:*)
             job_undo "${_ca#undo:}" ;;
         side-eject:*)
@@ -2998,7 +3041,8 @@ paste() {
         echo "$list" | while read -r file; do
             case "$mode" in
                 copy) cp -ra -- "$file" .;;
-                move) mv     -- "$file" .;;
+                move) mv     -- "$file" . &&
+                          view_moved "$file" "./$(basename -- "$file")" ;;
             esac
         done
     fi
@@ -3080,7 +3124,7 @@ rename() {
             if [ -e "$name" ]; then
                 notify "$name already exists"
             elif [ "$name" ] && [ "$name" != "$f" ]; then
-                mv -- "$f" "$name"
+                mv -- "$f" "$name" && view_moved "$f" "$name"
                 selection_set_selected "$name"
             fi
         }
@@ -3375,24 +3419,196 @@ dnd() {
     echo "$fx" | xargs -d '\n' $dragoncmd -a -x &
 }
 
-lssort() {
-    if [ "$1" ]; then
-        echo "$1" > "$SORT_FILE"
-    else
-        rm -f "$SORT_FILE"
-    fi
+# ==== the view and the order of each folder ====
+#
+# One word per file, in a copy of the folder tree:
+#   $VIEW_DIR/dirs/home/me/Music/.view      grid, list or table
+#   $VIEW_DIR/dirs/home/me/Music/.sort-by   as below, or `reverse size'
+#   $VIEW_DIR/default/view, sort-by         for all the others
+# A .sort-by in the folder itself is read too, never written.
+
+# sets _vd: where the choices for folder $1 are kept
+view_place() {
+    _vd=/dev/null
+    case "$1" in
+        /*) _vr=$1 ;;
+        *)  _vr=./$1 ;;
+    esac
+    _vr=$(cd -P -- "$_vr" 2>/dev/null && pwd -P) || return 1
+    case "$_vr" in
+        /) _vr= ;;
+        //*) _vr=${_vr#/} ;;
+    esac
+    # an opened archive is only there for now, and so are its choices
+    case "$_vr/" in
+        "$SYSRUN_DIR"/*) _vd=$TMP_DIR/view$_vr ;;
+        *)               _vd=$VIEW_DIR/dirs$_vr ;;
+    esac
+}
+
+# sets _vw: the word in file $1
+view_word() {
+    _vw=
+    [ -f "$1" ] && [ -r "$1" ] || return 1
+    IFS= read -r _vw < "$1"
+    [ -n "$_vw" ]
+}
+
+# nothing but these words is taken from a file
+view_ok() {
+    case "$1" in grid|list|table) return 0 ;; esac
+    return 1
+}
+sort_ok() {
+    case "${1#reverse }" in
+        name|none|size|time|version|extension|width) return 0 ;;
+    esac
+    return 1
+}
+
+# sets view_layout and view_sort for folder $1
+view_load() {
+    view_place "$1"
+    view_layout= view_sort=
+    for _vf in "$_vd/.view" "$VIEW_DIR/default/view"; do
+        view_word "$_vf" && view_ok "$_vw" && { view_layout=$_vw; break; }
+    done
+    [ -n "$view_layout" ] || view_layout=${ntrm_layout:-grid}
+    for _vf in "$_vd/.sort-by" "$1/.sort-by" "$VIEW_DIR/default/sort-by"; do
+        view_word "$_vf" && sort_ok "$_vw" && { view_sort=$_vw; break; }
+    done
+    [ -n "$view_sort" ] || view_sort=name
+}
+
+# view_put DIR FILE WORD
+view_put() {
+    { (umask 077; mkdir -p -- "$1" && printf '%s\n' "$3" > "$1/$2"); } 2>/dev/null || {
+        notify "Could not save the view of this folder"
+        return 1
+    }
+}
+
+# the folder shown
+view_here() {
+    if [ -n "$_in_trash" ]; then _vh=$TRASH_MAIN/files; else _vh=.; fi
+}
+
+view_set_layout() {
+    view_ok "$1" || return 0
+    view_here
+    view_place "$_vh" && view_put "$_vd" .view "$1"
+}
+
+view_set_sort() {
+    view_place . && view_put "$_vd" .sort-by "$1"
+}
+
+# a column was chosen: as people expect it first, then the other way round
+view_sort_by() {
+    view_load .
+    case "$1" in
+        Name)     _vn=name ;;
+        Size)     _vn=size ;;
+        Modified) _vn=time ;;
+        Type)     _vn=extension ;;
+        text)     _vn=${view_sort#reverse } ;;
+        *)        return 0 ;;
+    esac
+    [ "$view_sort" = "$_vn" ] && _vn="reverse $_vn"
+    view_set_sort "$_vn"
+}
+
+# sets _vc: the column of ntrm that stands for the order $1
+view_column() {
+    case "$1" in
+        name)                _vc=Name ;;
+        'reverse name')      _vc=Name:desc ;;
+        size)                _vc=Size:desc ;;
+        'reverse size')      _vc=Size ;;
+        time)                _vc=Modified:desc ;;
+        'reverse time')      _vc=Modified ;;
+        extension)           _vc=Type ;;
+        'reverse extension') _vc=Type:desc ;;
+        *)                   _vc=none ;;
+    esac
+}
+
+view_drop() {
+    rm -f -- "$_vd/.view" "$_vd/.sort-by" 2>/dev/null
+    # and the folders left empty by that
+    case "$_vd" in
+        "$VIEW_DIR/dirs"/*)
+            (cd -- "$VIEW_DIR/dirs" && rmdir -p -- ".${_vd#"$VIEW_DIR/dirs"}") 2>/dev/null ;;
+    esac
+    return 0
+}
+
+view_default() {
+    view_here
+    view_load "$_vh"
+    view_put "$VIEW_DIR/default" view "$view_layout" || return 0
+    [ -n "$_in_trash" ] || view_put "$VIEW_DIR/default" sort-by "$view_sort" || return 0
+    # this folder follows it from now on, unless its own .sort-by says otherwise
+    [ -f "$_vh/.sort-by" ] || view_drop
+    notify "Folders without a view of their own now look like this"
+}
+
+view_reset() {
+    view_here
+    view_place "$_vh" && view_drop
+}
+
+# folder $1 is now $2: what was chosen for it, and in it, goes along
+view_moved() {
+    [ -d "$VIEW_DIR/dirs" ] && [ -d "$2" ] && [ ! -L "$2" ] || return 0
+    _vo=$(cd -P -- "$(dirname -- "$1")" 2>/dev/null && pwd -P) || return 0
+    _vo=$VIEW_DIR/dirs${_vo%/}/$(basename -- "$1")
+    view_place "$2" || return 0
+    # left from another folder that had this name
+    [ -d "$_vd" ] && {
+        find "$_vd" -type f \( -name .view -o -name .sort-by \) -delete
+        find "$_vd" -depth -type d -empty -delete
+    } 2>/dev/null
+    [ -d "$_vo" ] && [ ! -e "$_vd" ] || return 0
+    (umask 077; mkdir -p -- "$(dirname -- "$_vd")") 2>/dev/null &&
+        mv -- "$_vo" "$_vd" 2>/dev/null
+    return 0
+}
+
+# now and then: forgets folders that are gone. One that may only be unmounted
+# or out of reach is kept
+view_clean() {
+    [ -d "$VIEW_DIR/dirs" ] || return 0
+    [ -z "$(find "$VIEW_DIR/cleaned" -mtime -30 2>/dev/null)" ] || return 0
+    : > "$VIEW_DIR/cleaned"
+    find "$VIEW_DIR/dirs" -type f \( -name .view -o -name .sort-by \) ! -path "*$NL*" |
+        while IFS= read -r _vf; do
+            _vr=${_vf#"$VIEW_DIR/dirs"}
+            _vr=${_vr%/*}
+            [ -n "$_vr" ] && [ ! -e "$_vr" ] && [ ! -L "$_vr" ] || continue
+            case "$_vr/" in
+                "$MOUNTS_DIR"/*|/media/*|/mnt/*|/run/*) continue ;;
+            esac
+            _vu=$_vr
+            while [ -n "$_vu" ] && [ ! -e "$_vu" ]; do _vu=${_vu%/*}; done
+            [ -n "$_vu" ] && [ -r "$_vu" ] && [ -x "$_vu" ] || continue
+            # nothing in it: a place to mount something on
+            [ -n "$(command ls -A "$_vu" 2>/dev/null | head -n1)" ] || continue
+            rm -f -- "$_vf"
+        done
+    find "$VIEW_DIR/dirs" -mindepth 1 -depth -type d -empty -delete 2>/dev/null
 }
 
 sort_normally() {
-    lssort ''
+    view_set_sort name
 }
 
 sort_by_time() {
-    lssort time
+    view_set_sort time
 }
 
 sort_by_size() {
-    lssort size
+    view_set_sort size
 }
 
 # ==== main ui ====
@@ -3418,25 +3634,15 @@ list() {
         lsopts="$lsopts -A"
     fi
 
-    sort=
-    if [ -d "$1" ] && [ -f "$1"/.sort-by ]
-    then sort=$(cat "$1"/.sort-by)
-    elif [ -f ./.sort-by ]
-    then sort=$(cat ./.sort-by)
-    elif [ -f "$SORT_FILE" ]
-    then sort=$(cat "$SORT_FILE")
-    fi
-    # nothing but the words below is taken from the sort file
-    sort_reverse=
+    _ld=.
+    [ -d "$1" ] && _ld=$1
+    view_load "$_ld"
+    sort=$view_sort sort_reverse=
     case "$sort" in
         'reverse '*) sort_reverse=reverse; sort=${sort#reverse } ;;
     esac
-    case "$sort" in
-        name) ;; # already sorted by name
-        none|size|time|version|extension|width)
-            lsopts="$lsopts --sort=$sort" ;;
-        *)  sort_reverse= ;;
-    esac
+    # (it is sorted by name already)
+    [ "$sort" = name ] || lsopts="$lsopts --sort=$sort"
     [ "$sort_reverse" = reverse ] &&
         lsopts="$lsopts --reverse"
 
@@ -3856,9 +4062,14 @@ conf_init() {
     add_fun chmod_op        'Chmod'
     add_fun du_op           'Disk usage'
     add_fun stat_op         'File status'
-    add_fun sort_normally   'Sort normally'
-    add_fun sort_by_time    'Sort by time'
-    add_fun sort_by_size    'Sort by size'
+    # in ntrm these are in the View menu
+    [ "$MENU" = ntrm ] || {
+        add_fun sort_normally   'Sort normally'
+        add_fun sort_by_time    'Sort by time'
+        add_fun sort_by_size    'Sort by size'
+        add_fun view_default    'Use this order for all folders'
+        add_fun view_reset      'Reset the order of this folder'
+    }
     add_fun search          'Search for files here'
     add_fun tog_hidden      'Show/hide hidden files'
     add_fun goto            'Go to'
@@ -3897,6 +4108,10 @@ conf_init() {
             bind ctrl-1     layout-grid    'Grid view'
             bind ctrl-2     layout-list    'List view'
             bind ctrl-3     layout-table   'Details view'
+            bind alt-n      'sort Name'     'Sort by name'
+            bind alt-s      'sort Size'     'Sort by size'
+            bind alt-d      'sort Modified' 'Sort by modification time'
+            bind alt-r      sort-reverse    'Reverse the order'
             bind ctrl-l     funq goto
             bind alt-page-up   "$cmd_pv_up"   'Scroll preview up'
             bind alt-page-down   "$cmd_pv_down" 'Scroll preview down' ;;
@@ -4064,6 +4279,7 @@ main() {
                         return 1
                     } ;;
             esac
+            view_clean > /dev/null 2>&1 &
             archive_mnt=
             res=.
             cursor_name=$select_name

@@ -114,6 +114,23 @@ Example config file (~/.config/fmzrc.sh):
   TERMINAL=st
 #+end_src
 
+** View and order of each folder
+Choosing a layout (grid, list, details) or an order applies to the current folder only and is kept for it.
+Nothing is written in the folder itself: the choices are single words in a copy of the folder tree.
+
+#+begin_example
+  ~/.local/state/fmz/default/view                         grid
+  ~/.local/state/fmz/default/sort-by                      name
+  ~/.local/state/fmz/dirs/home/me/Downloads/.view         table
+  ~/.local/state/fmz/dirs/home/me/Downloads/.sort-by      reverse size
+#+end_example
+
+- Views: grid, list, table.
+- Orders, as in ~ls --sort~: name, size, time, extension, version, width, none; with ~reverse~ before it the other way round.
+- The first one found counts: the choice kept for the folder, a =.sort-by= file in the folder itself (only read), the default.
+- "Use this view for all folders" makes the current one the default. "Reset the view of this folder" forgets its own.
+- Renaming or moving a folder in fmz takes its choices along. Folders that are gone are forgotten after a while.
+
 ** Mount monitor
 #+begin_src shell-script
   fmz --mount-monitor
