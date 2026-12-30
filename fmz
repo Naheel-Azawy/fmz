@@ -2720,6 +2720,9 @@ menu_search() {
         ntrm)
             menu_ntrm                      \
                 --nt-icons                 \
+                --nt-bind "esc${TAB}abort"      \
+                --nt-bind "alt-left${TAB}abort" \
+                --nt-bind "alt-up${TAB}abort"   \
                 --preview-window "$PV_WIN" \
                 --preview "$(pv_argv preview_path)" ;;
     esac
@@ -2839,13 +2842,23 @@ menu_main_list() {
 # ==== operations ====
 
 search() {
+    # ntrm shows names as they are, with icons in place of colors
+    _color=always
+    [ "$MENU" = ntrm ] && _color=never
     res=$(if exists fd; then
-              fd --color=always -L -H -t f -E "*$NL*"
+              fd --color=$_color -L -H -t f -E "*$NL*"
           else
               find . -type f ! -path "*$NL*"
           fi | menu_search)
-    d=$(dirname "$res")
-    query=$(basename "$res")
+    query=
+    # a button or the sidebar of the window was used, not a file chosen: as in
+    # the main loop (a file name never starts with a `$' here, see nt_value)
+    [ "$MENU" = ntrm ] && case "$res" in
+        '$ '*) eval "${res#??}"; return ;;
+    esac
+    [ -n "$res" ] || return 0
+    d=$(dirname -- "$res")
+    query=$(basename -- "$res")
     cd -- "$d" || return 1
 }
 
