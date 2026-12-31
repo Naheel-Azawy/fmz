@@ -139,6 +139,15 @@ sleep .2; [ -e cdst/large ] && was=1; kill -TERM $!; wait $! 2>/dev/null
 ok cancel "1 Cancelled: Copying 'large' " "$was $(note) $(ls cdst)"
 rm slow/large
 
+# ---- devices, with a stand-in for udisksctl
+
+mkdir -p "$T/bin" dev; echo no > dev/no
+printf '#!/bin/sh\necho "Error mounting $3: wrong type" >&2\nexit 1\n' > "$T/bin/udisksctl"
+chmod +x "$T/bin/udisksctl"; cd dev || exit
+job 'op_get() { op_mode=copy op_items=$W/dst2/x; }; PATH=$T/bin:$PATH; device_mount "$UNMOUNTED /dev/zz9 STICK(1G)"' > /dev/null
+ok mount-error "Error mounting /dev/zz9: wrong type|no" "$(note | sed 's/ *$//')|$(ls | flat)"
+cd ..
+
 # ---- from other programs: there is no session
 
 unset FMZ_NTRM; mkdir -p from to; echo hey > from/one; cd to || exit
@@ -186,6 +195,11 @@ if command -v tmux > /dev/null && command -v fzf > /dev/null; then
     start x; key M-x; key r e n a m e Enter; ok fzf-menu 1 "$(screen | grep -c 'Rename>')"; key Escape; leave
     start x; key C-l; key T r a s h Enter; ok fzf-trash-view 1 "$(screen | grep -c '^ *Trash  ')"
     key Escape; leave; ok fzf-trash-back "$W/x" "$(cat "$T/cd")"
+    # another fmz unmounts what this one shows
+    start x/sub; (cd "$HOME" && fmz "device_free $W/x"); sleep .5
+    ok leaves-device 1 "$(screen | grep -c "'x' is being unmounted")"; leave
+    ok goes-home "$HOME" "$(cat "$T/cd")"
+    start x; key C-n; (cd "$HOME" && fmz "device_free $W/x"); ok not-while-asked 1 "$(screen | grep -c 'New>')"; key Escape; leave
     ok session-clean "" "$(ls "$XDG_RUNTIME_DIR/fmz" | grep session)"
 fi
 

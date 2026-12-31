@@ -239,7 +239,11 @@ menu_list() {
     view_load "$view_of"
     place_load
     ans=quit ans_items= ans_at= ans_mode=
+    # while this file has something in it another fmz may ask us to leave a
+    # device (see device_free)
+    echo "$MENU" > "$TMP_DIR/idle"
     "${MENU}_list" || return 1
+    : > "$TMP_DIR/idle"
     query=
 }
 
@@ -302,6 +306,10 @@ menu_job_done() { "${MENU}_job_done" "$@"; }
 # menu_release: nothing here looks at the folder shown any more
 menu_places()  { "${MENU}_places"; }
 menu_release() { "${MENU}_release"; }
+
+# menu_poke MENU SESSION: makes menu_list of another fmz, that uses MENU, answer
+# `refresh'. SESSION is its folder
+menu_poke() { "$1_poke" "$2"; }
 
 # for previews: the line about the file (fails if there is no room for more),
 # an image, and stpv
@@ -481,6 +489,7 @@ EOF
                            --preview="'$SELF' --menu fzf --eval preview $_item")
     _rc=$?
     [ -z "$fzf_images" ] || stpvimg --clear "$ID"
+    [ ! -s "$TMP_DIR/leave" ] || { ans=refresh; return 0; } # poked
     case "$_rc" in
         0|1) ;;
         130) return 0 ;; # quit
@@ -552,7 +561,12 @@ fzf_text() {
 
 # seen above the next list, or at once if there is none (fmz --eval)
 fzf_notify() {
-    if [ -n "$FZF_NOTE" ]; then lines "$1" >> "$FZF_NOTE"; else lines "$1"; fi
+    if [ -n "$FZF_NOTE" ]; then
+        lines "$1" >> "$FZF_NOTE"
+    else
+        [ -z "$fzf_drawn" ] || printf '\r\033[K'
+        lines "$1"
+    fi
 }
 
 fzf_output() {
@@ -586,20 +600,47 @@ fzf_copied() { :; }
 # the list cannot be used while something else has the terminal: this waits
 fzf_job() {
     fzf_geometry
-    trap : INT
+    trap : INT # only for the job
     ( job_main "$JOB_DIR/$1" )
-    trap - INT
     job_ended "$1" "$place_name"
 }
 
-# on the last line of the screen
+# in place of the list, or on one line if there is none (fmz --eval)
 fzf_progress() {
-    _pct=
-    [ "$4" -lt 0 ] || _pct="$4%  "
-    printf '\033[%d;1H\033[K%.*s' "$fzf_rows" "$((fzf_cols - 1))" "$_pct$2  $3  (Ctrl+C cancels)"
+    [ "$*" != "$fzf_drawn" ] || return 0
+    fzf_drawn=$*
+    _width=$((fzf_cols - 12)) _bar= _rest= _percent=
+    [ "$_width" -le 60 ] || _width=60
+    [ "$4" -lt 0 ] || _percent="$4%"
+    if [ -z "$FZF_NOTE" ]; then
+        printf '\r\033[K%.*s' "$((fzf_cols - 1))" "${_percent:+$_percent  }$2  $3"
+        return
+    fi
+    _i=0
+    while [ $_i -lt $_width ]; do
+        if [ $((_i * 100)) -lt $(($4 * _width)) ]; then _bar=$_bar━; else _rest=$_rest─; fi
+        _i=$((_i + 1))
+    done
+    printf '\033[H\033[K\n  \033[1m%.*s\033[0m\033[K\n' "$((fzf_cols - 4))" "$2"
+    printf '  \033[1;34m%s\033[0;2m%s\033[0m  %s\033[K\n' "$_bar" "$_rest" "$_percent"
+    printf '  %.*s\033[K\n\033[K\n  \033[2mCtrl+C cancels\033[0m\033[K\n\033[J' \
+           "$((fzf_cols - 4))" "$3"
 }
 
 fzf_job_done() { :; }
+
+fzf_poke() {
+    ps -eo pid=,ppid=,comm= | awk -v top="${1##*-}" '
+        { parent[$1] = $2; name[$1] = $3 }
+        END {
+            for (p in name) {
+                if (name[p] != "fzf") continue
+                for (q = p; q != top && q > 1; q = parent[q]);
+                if (q == top) print p
+            }
+        }' | xargs -r kill
+}
+
 fzf_places()   { :; }
 fzf_release()  { :; }
 
@@ -652,6 +693,7 @@ ntrm_start() {
     nt_start "$@" $ntrm_opts || { echo "Could not start ntrm" >&2; return 1; }
     cd -- "$_here" 2>/dev/null ||:
     export NT_PID
+    lines "$NT_AUX" > "$TMP_DIR/aux"
     trap 'exit 1' INT
 
     # 5 and 6 are the real output, for the answer at the end
@@ -822,6 +864,7 @@ ntrm_answer() {
             ans_items=$ev_vals
             case "${ev_entry:-$ev_name}" in
                 quit)       ans=quit ;;
+                poke)       ans=refresh ;;
                 fun.*)      ans=${ev_entry:-$ev_name} ans=${ans#fun.} ;;
                 undo.*)     ans=undo ans_at=${ev_name#undo.} ;;
                 job-done.*)
@@ -921,32 +964,23 @@ ntrm_send_menus() {
     fi
 }
 
-# ntrm_menu NAME < "FUNCTION LABEL" lines: with the keys they are bound to
+# ntrm_menu NAME < "FUNCTION LABEL" lines
 ntrm_menu() {
-    BINDS=$list_binds ON=$_on awk '
-        BEGIN {
-            key["zoom-in"] = "Ctrl++"; key["zoom-out"] = "Ctrl+-"; key["zoom-reset"] = "Ctrl+0"
-            n = split(ENVIRON["BINDS"], line, "\n")
-            for (i = n; i > 0; i--) {
-                split(line[i], w, "\t")
-                sub(/^fun /, "", w[2])
-                m = split(w[1] == "del" ? "delete" : w[1], part, "-")
-                k = ""
-                for (j = 1; j <= m; j++)
-                    k = k (j > 1 ? "+" : "") toupper(substr(part[j], 1, 1)) substr(part[j], 2)
-                key[w[2]] = k
-            }
-            n = split(ENVIRON["ON"], w, " ")
-            for (i = 1; i <= n; i++) on[w[i]] = 1
-        }
+    funs_table | awk -F "$TAB" -v OFS="$TAB" '
+        BEGIN { key["zoom-in"] = "Ctrl++"; key["zoom-out"] = "Ctrl+-"; key["zoom-reset"] = "Ctrl+0" }
         $1 == "-" { print "-"; next }
-        NF {
-            f = $1; sub(/^[^ ]* /, "")
-            printf "%s\t%s\t", (f ~ /-/ ? f : "fun." f), $0
-            if (f ~ /-/) printf "do=%s ", f
-            if (f in key) printf "key=%s ", key[f]
-            print (f in on ? "checked=on" : "")
+        {
+            # layout-grid and the like are done by ntrm itself
+            own = $1 ~ /-/
+            k = $1 in key ? key[$1] : $3
+            print own ? $1 : "fun." $1, $2,
+                  (own ? "do=" $1 " " : "") (k ? "key=" k " " : "") ($4 ? "checked=on" : "")
         }' | nt_block "menu $1"
+}
+
+ntrm_poke() {
+    _aux=$(cat "$1/aux")
+    [ ! -p "$_aux" ] || nt_fmt emit poke 1<> "$_aux"
 }
 
 # the folder shown: ntrm tells when it changes
@@ -1002,7 +1036,7 @@ ntrm_places() {
         ntrm_place Trash Trash user-trash-symbolic places
         ntrm_place 'File System' / drive-harddisk-symbolic places
         devs_ls 2>/dev/null | while IFS= read -r _dev; do
-            _name=$(lines "$_dev" | awk '{ n = $3; sub(".*/", "", n); if (n == "" || n ~ /^\(/) n = $2; print n }')
+            _name=$(device_name "$_dev")
             case "$_dev" in
                 "$MOUNTED"*)
                     ntrm_place "$_name" "$_dev" drive-removable-media-symbolic devices eject ;;
@@ -1765,9 +1799,11 @@ archive_cmd() {
 #   pid       of the process, to cancel it; `ended' exists when it is over
 #   made      the last thing it made
 #   trashed   what went to the trash, "FILE THERE<TAB>WHERE IT WAS" (for Undo)
+#   mounted   where a device was mounted; `busy' exists if one is still in use
 #   err       what went wrong
 
 job_last=0
+device_job=     # the last (un)mount job that ended, until that is dealt with
 
 # job_start KIND PATHS [FOLDER [replace|both|skip [ARCHIVE]]]
 job_start() {
@@ -1798,6 +1834,12 @@ job_words() {
             job_done="Deleted $_what" ;;
         emptytrash)
             job_doing="Emptying the Trash" job_done="Trash emptied" ;;
+        mount)
+            _what=$(device_name "$2")
+            job_doing="Mounting '$_what'" job_done="Mounted '$_what'" ;;
+        unmount)
+            job_doing="Unmounting '${3##*/}'" job_done="Unmounted '${3##*/}'"
+            case "$2" in *' /dev/'*) job_done="$job_done. It can be removed now" ;; esac ;;
     esac
 }
 
@@ -1819,6 +1861,8 @@ job_running() {
 # job_ended JOB ITEM: on to what the job made, if it is here and ITEM, that
 # under the cursor now, is the one from when it started. Fails if not
 job_ended() {
+    IFS= read -r _kind < "$JOB_DIR/$1/job"
+    case "$_kind" in mount|unmount) device_job=$1 ;; esac
     [ -f "$JOB_DIR/$1/made" ] || return 1
     IFS= read -r _made < "$JOB_DIR/$1/made"
     [ "$kind" = files ] && [ "${_made%/*}" = "${PWD%/}" ] &&
@@ -1879,6 +1923,15 @@ job_main() {
             src=$jname made=$jdest/$jname
             there_is "$made" || partial=$made
             job_step ;;
+        mount)
+            IFS= read -r src < "$jdir/items"
+            # at once: a password may be asked for below it
+            job_report
+            job_step ;;
+        unmount)
+            IFS= read -r src < "$jdir/items"
+            [ -z "$jname" ] || job_flush "$jname"
+            job_step ;;
         *)
             case "$jkind" in copy|move)
                 all_bytes=$(xargs -d '\n' du -sbc --apparent-size -- \
@@ -1897,7 +1950,9 @@ job_main() {
     esac
 
     : > "$jdir/ended"
-    if [ "$failed" -gt 0 ]; then
+    if [ -f "$jdir/busy" ]; then
+        : # asked about by device_done
+    elif [ "$failed" -gt 0 ]; then
         menu_notify "$(grep -m1 . "$jdir/err")"
     elif [ -s "$jdir/trashed" ]; then
         menu_notify "$job_done" undo "${jdir##*/}"
@@ -1930,7 +1985,9 @@ job_step() {
         [ "$jkind" != move ] || [ -z "$partial" ] || view_moved "$src" "$made"
     else
         failed=$((failed + 1))
-        echo "Could not finish: $job_doing${src:+ (${src##*/})}" >> "$jdir/err"
+        _which=
+        [ "$all_items" -le 1 ] || _which=" (${src##*/})"
+        lines "Could not finish: $job_doing$_which" >> "$jdir/err"
     fi
     done_items=$((done_items + 1))
     [ "${all_bytes:-0}" = 0 ] || done_bytes=$((done_bytes + $(size_of "$made")))
@@ -1963,7 +2020,43 @@ job_work() {
                 lines "./${src#"${jdest%/}/"}"
             done < "$jdir/items" | xargs -d '\n' "$SELF" --eval pack "$jname" ;;
         emptytrash) trash_empty ;;
+        mount)
+            if _out=$(devs_mount "$src" 2>&1); then
+                devs_mountpoint "$src" > "$jdir/mounted"
+            else
+                # all of it on one line: that is what is told
+                lines "$_out" | remove_ansi | grep -v '>>>' |
+                    sed 's/^ERROR: //' | tr '\n' ' ' >&2
+                echo >&2
+                return 1
+            fi ;;
+        unmount)
+            # what looked at it may need a moment to let go
+            for _nap in .1 .3 .6 1 0; do
+                _out=$(export LC_ALL=C; devs_unmount "$src" 2>&1) && return
+                case "$_out" in *busy*) sleep $_nap ;; *) break ;; esac
+            done
+            case "$_out" in *busy*) : > "$jdir/busy" ;; esac
+            lines "$_out" | grep -v '>>>' >&2
+            return 1 ;;
     esac
+}
+
+# writes out all that is meant for the device mounted at $1, or it would seem
+# to hang at the end
+job_flush() {
+    sync -f -- "$1" 2>/dev/null &
+    _sync=$!
+    _all=1
+    sleep .1
+    while kill -0 "$_sync" 2>/dev/null; do
+        _left=$(awk '/^(Dirty|Writeback):/ { n += $2 } END { print n + 0 }' /proc/meminfo)
+        [ "$_left" -le "$_all" ] || _all=$_left
+        menu_progress "${jdir##*/}" "$job_doing" \
+                      "$(numfmt --to=iec $((_left * 1024))) left to write" \
+                      $(((_all - _left) * 100 / _all))
+        sleep .3
+    done
 }
 
 # copy over what is there: folders merge, files are replaced
@@ -2018,7 +2111,9 @@ job_report() {
     elif [ "$all_items" -gt 1 ]; then
         _percent=$((done_items * 100 / all_items))
     fi
-    menu_progress "${jdir##*/}" "$job_doing" "${src##*/}" "$_percent"
+    _detail=${src##*/}
+    case "$jkind" in mount|unmount) _detail='Waiting for the device' ;; esac
+    menu_progress "${jdir##*/}" "$job_doing" "$_detail" "$_percent"
 }
 
 job_term() {
@@ -2281,6 +2376,10 @@ devs_mount() {
 }
 
 devs_unmount() {
+    case "$1" in /*)
+        folder_unmount "$1"
+        return ;;
+    esac
     dev=$(echo "$@" | awk '{print $2}')
     case "$dev" in
         /dev/*) blocks_unmount "$@" ;;
@@ -2288,6 +2387,17 @@ devs_unmount() {
         GVFS*)  gvfs_unmount   "$@" ;;
         FUSE.*) fuse_unmount   "$@" ;;
         *)      return 1 ;;
+    esac
+}
+
+# for what is not in the list
+folder_unmount() {
+    case "$(findmnt -T "$1" -no fstype):$1" in
+        fuse.simple-mtpfs:*|*:"$MOUNTS_DIR"/[0-9]*:\ *)
+            mtp_umount_path "$1" ;;
+        fuse.gvfsd-fuse:*) gio mount -u "$1" ;;
+        fuse*)             mtp_fm -u "$1" ;;
+        *)                 umount -- "$1" ;;
     esac
 }
 
@@ -2303,35 +2413,6 @@ devs_mountpoint() {
 }
 
 # sync
-
-dirt() {
-    sed -En 's/Dirty:\s+(.+) kB/\1/p' /proc/meminfo
-}
-
-sync_progress() {
-    init=$(dirt)
-
-    if [ "$init" -lt 1024 ]; then
-        sync
-        return
-    fi
-
-    syncing="$TMP_DIR/sync-prog"
-    touch "$syncing"
-    {
-        sync
-        rm "$syncing"
-    } &
-
-    while [ -e "$syncing" ]; do
-        now=$(dirt)
-        per=$(( (init - now) * 100 / init ))
-        # echo "$per $now $init"
-        printf '%.2f%%\r' "$per"
-        sleep .5
-    done
-    echo
-}
 
 mount_monitor() {
     # TODO: add mtp and others
@@ -2492,7 +2573,7 @@ goto() {
     _place=$({
                 lines "$PWD"
                 goto_items
-            } | menu_pick --title "Go to" --text "Ctrl+U unmounts a device" \
+            } | awk '!seen[$0]++' | menu_pick --title "Go to" --text "Ctrl+U unmounts a device" \
                           --free --key ctrl-u UNMOUNT)
     [ -z "$_place" ] || goto_run "$(expand_home "$_place")"
 }
@@ -2518,58 +2599,134 @@ goto_run() {
 }
 
 device_mount() {
-    menu_output
-    echo 'Mounting...'
-    devs_mount "$1" && enter "$(devs_mountpoint "$1")"
-    menu_places
-    menu_wait
+    job_start mount "$1"
 }
 
+# the name to show for $1, a line of devs_ls
+device_name() {
+    lines "$1" | awk '{
+        n = $3
+        sub(".*/", "", n); sub(/\(.*/, "", n)
+        print n == "" ? $2 : n
+    }'
+}
+
+# device_unmount DEVICE [FOLDER]: a line of devs_ls, or a folder of a kind not
+# listed there; and where it is mounted
 device_unmount() {
-    mp=$(devs_mountpoint "$1")
-    menu_output
-    echo 'Unmounting...'
-    [ "$(findmnt -T . -no source)" != "$(lines "$1" | awk '{ print $2 }')" ] || cd
-    [ -z "$mp" ] || case "$PWD/" in "$mp"/*) cd ;; esac
-    menu_release
-    run sync_progress
-    devs_unmount "$1" || {
-        err "Failed unmounting${mp:+ from $mp}"
-        [ -z "$mp" ] || ! exists lsof || {
-            _users=$(lsof -- "$mp" 2>/dev/null)
-            lines "$_users"
-            [ -z "$_users" ] ||
-                [ -z "$(menu_ask -d 'Kill all of these?' "$_users" Kill)" ] || {
-                # shellcheck disable=SC2046
-                run kill $(lines "$_users" | awk 'NR > 1 { print $2 }' | sort -u)
-                sleep .3
-                devs_unmount "$1" || err "Failed unmounting again"
-            }
-        }
+    mp=${2:-$(devs_mountpoint "$1")}
+    [ -z "$mp" ] || {
+        mp=$(realpath -m -- "$mp")
+        case "$HOME/" in "${mp%/}"/*)
+            menu_notify "This cannot be unmounted: your home folder is there"
+            return ;;
+        esac
+        device_free "$mp" || return 0
     }
-    menu_places
-    menu_wait
+    job_start unmount "$1" / '' "$mp"
 }
 
+# the one we are in
 unmount_cwd_if_mounted() {
-    cwd=$PWD
+    mp=$(findmnt -T . -no target)
     dev=$(findmnt -T . -no source)
-    fst=$(findmnt -T . -no fstype)
-    root=$(findmnt -T . -no target)
-    cd
+    case "$dev" in
+        /dev/*)     device_unmount "$MOUNTED $dev" "$mp" ;;
+        gvfsd-fuse)
+            _dir=$(pwd -P)
+            _dir=${_dir#"$mp"/}
+            device_unmount "$mp/${_dir%%/*}" "$mp/${_dir%%/*}" ;;
+        *)          device_unmount "$mp" "$mp" ;;
+    esac
+}
+
+# is folder $1 on the device mounted at $2? So is an archive there, opened
+device_has() {
+    case "$1/" in "$2"/*) return 0 ;; esac
+    case "$1/" in "$SYSRUN_DIR"/archivemount-wrapper/*) ;; *) return 1 ;; esac
+    _origin=${1#"$SYSRUN_DIR"/archivemount-wrapper/}
+    _origin=$SYSRUN_DIR/archivemount-wrapper/${_origin%%/*}-origin
+    [ -f "$_origin" ] && device_has "$(cat "$_origin")" "$2"
+}
+
+# Makes every fmz let go of the device mounted at $1. Those that only show a
+# folder there go home. Fails if one is at work on it
+device_free() {
+    for _session in "$SYSRUN_DIR"/session-*; do
+        kill -0 "${_session##*-}" 2>/dev/null || continue
+        for _job in "$_session"/jobs/j*; do
+            [ -f "$_job/pid" ] && [ ! -f "$_job/ended" ] &&
+                kill -0 "$(cat "$_job/pid")" 2>/dev/null &&
+                MP=$1 awk 'index($0 "/", ENVIRON["MP"] "/") == 1 { f = 1 }
+                           END { exit !f }' "$_job/items" "$_job/job" || continue
+            menu_notify "Not unmounted: an operation is still using '${1##*/}'"
+            return 1
+        done
+    done
+
+    device_leave "$1"
+    for _try in 1 2 3 4 5 6 7 8; do
+        _waiting=
+        for _session in "$SYSRUN_DIR"/session-*; do
+            _pid=${_session##*-}
+            [ "$_pid" != "$ID" ] && [ -s "$_session/idle" ] &&
+                device_has "$(readlink "/proc/$_pid/cwd")" "$1" || continue
+            _waiting=1
+            lines "$1" > "$_session/leave"
+            menu_poke "$(cat "$_session/idle")" "$_session"
+        done
+        [ -n "$_waiting" ] || break
+        sleep .25
+    done
+}
+
+# we let go of the device mounted at $1
+device_leave() {
+    ! device_has "$(pwd -P)" "$1" || cd
+    for _origin in "$SYSRUN_DIR"/archivemount-wrapper/*-origin; do
+        [ -f "$_origin" ] || continue
+        _archive=$(cat "$_origin")
+        ! device_has "$_archive" "$1" || archive_umount -q "$_archive"
+    done > /dev/null 2>&1
     menu_release
-    case "$fst:$root" in
-        fuse.simple-mtpfs:*|*:"$MOUNTS_DIR"/[0-9]*:\ *)
-            _out=$(mtp_umount_path "$root" 2>&1) ;;
-        *)
-            if [ "$dev" = 'gvfsd-fuse' ]; then
-                _out=$(gio mount -u "$cwd" 2>&1)
-            else
-                _out=$(udisksctl unmount --no-user-interaction -b "$dev" 2>&1)
-            fi ;;
-    esac || cd -- "$cwd"
-    menu_notify "${_out:-Unmounted $root}"
+}
+
+# another fmz asked for that
+device_asked() {
+    IFS= read -r _mp < "$TMP_DIR/leave"
+    rm -f "$TMP_DIR/leave"
+    device_has "$(pwd -P)" "$_mp" || return 0
+    device_leave "$_mp"
+    menu_notify "'${_mp##*/}' is being unmounted"
+}
+
+# after the job $device_job: into the device, if we still are where we were. Or
+# if it could not be unmounted because something uses it: by what
+device_done() {
+    _job=$JOB_DIR/$device_job device_job=
     menu_places
+    [ ! -f "$_job/mounted" ] || [ "$PWD" != "$(sed -n 2p "$_job/job")" ] ||
+        enter "$(cat "$_job/mounted")"
+    [ -f "$_job/busy" ] || return 0
+    dev=$(cat "$_job/items") mp=$(sed -n 4p "$_job/job")
+    _users=$(device_users "$mp")
+    set -- "Try again"
+    [ -z "$_users" ] || set -- "$@" "Close them"
+    case $(menu_ask -d "'${mp##*/}' is still in use" \
+                    "${_users:-No program was found that uses it.}" "$@") in
+        '')     return ;;
+        Close*) lsof -t -- "$mp" 2>/dev/null | xargs -r kill ;;
+    esac
+    device_unmount "$dev" "$mp"
+}
+
+# "PROGRAM (PID): FILE" lines
+device_users() {
+    lsof -F pcn -- "$1" 2>/dev/null | awk '
+        /^p/ { pid = substr($0, 2); shown = 0 }
+        /^c/ { name = substr($0, 2) }
+        /^n/ && !shown { print name " (" pid "): " substr($0, 2); shown = 1 }' |
+        head -n 10
 }
 
 # ==== operations ====
@@ -2603,12 +2760,39 @@ fun_label() {
     esac
 }
 
+# "FUNCTION LABEL" lines to "FUNCTION<TAB>LABEL<TAB>KEY<TAB>ON" ones, for menus.
+# KEY is what it is bound to; ON is 1 for what is in force, as the present order
+funs_table() {
+    BINDS=$list_binds ON=$(view_funs_on) awk -v OFS="$TAB" '
+        BEGIN {
+            n = split(ENVIRON["BINDS"], line, "\n")
+            for (i = n; i > 0; i--) {
+                split(line[i], w, "\t")
+                sub(/^fun /, "", w[2])
+                # ctrl-n: Ctrl+N
+                m = split(w[1] == "del" ? "delete" : w[1], part, "-")
+                k = ""
+                for (j = 1; j <= m; j++)
+                    k = k (j > 1 ? "+" : "") toupper(substr(part[j], 1, 1)) substr(part[j], 2)
+                key[w[2]] = k
+            }
+            n = split(ENVIRON["ON"], w, " ")
+            for (i = 1; i <= n; i++) on[w[i]] = 1
+        }
+        $1 == "-" { print "-"; next }
+        NF {
+            f = $1
+            sub(/^[^ ]* /, "")
+            print f, $0, key[f], (f in on ? 1 : "")
+        }'
+}
+
 # pick_fun TITLE < "FUNCTION LABEL" lines: runs the chosen one
 pick_fun() {
-    _funs=$(cat)
-    _label=$(lines "$_funs" | sed -n 's/^[^ ]* //p' | menu_pick --title "$1")
-    [ -z "$_label" ] || "$(lines "$_funs" | awk -v l="$_label" '
-        { f = $1; sub(/^[^ ]* /, "") } $0 == l { print f; exit }')"
+    _funs=$(funs_table | awk -F "$TAB" '$1 != "-" {
+                printf "%s\t%s %-34s %s\n", $1, ($4 ? "✓" : " "), $2, $3 }')
+    _line=$(lines "$_funs" | cut -f2- | menu_pick --title "$1")
+    [ -z "$_line" ] || "$(lines "$_funs" | grep -F -m1 -- "$TAB$_line" | cut -f1)"
 }
 
 menu() {
@@ -2637,7 +2821,10 @@ search() {
     while menu_list found; do
         case "$ans" in
             quit|go_up|nav_back) ;;
-            refresh)             continue ;;
+            refresh)
+                _was=$PWD
+                act
+                [ "$PWD" != "$_was" ] || continue ;;
             open)
                 enter_at "$ans_at"
                 query=${ans_at##*/} ;;
@@ -2977,6 +3164,8 @@ act() {
         undo)         undo "$ans_at" ;;
         *)            run_fun "$ans" ;;
     esac
+    [ ! -s "$TMP_DIR/leave" ] || device_asked
+    while [ -n "$device_job" ]; do device_done; done
 }
 
 main_loop() {
