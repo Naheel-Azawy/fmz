@@ -6,7 +6,7 @@ install:
 	mkdir -p $(BIN_PREFIX) $(APP_PREFIX)
 	cp -f fmz $(BIN_PREFIX)
 	cp -f fmz.desktop $(APP_PREFIX)
-	update-desktop-database
+	test -n "$(DESTDIR)" || update-desktop-database $(APP_PREFIX) 2>/dev/null || :
 
 uninstall:
 	rm -f $(BIN_PREFIX)/fmz

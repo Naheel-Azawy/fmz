@@ -3281,7 +3281,17 @@ trash_du Disk usage of the trash
         bookmark ~/$_dir
     done
 
-    [ ! -f "$CFG_FILE" ] || . "$CFG_FILE"
+    # the configs for all users, the least important first, then the user's
+    _files=$CFG_FILE _ifs=$IFS IFS=:
+    _dirs=
+    for _dir in ${XDG_CONFIG_DIRS:-/etc/xdg}; do
+        _dirs="$_dir/${NAME}rc.sh:$_dirs"
+    done
+    for _file in $_dirs$_files; do
+        IFS=$_ifs
+        [ ! -f "$_file" ] || . "$_file"
+    done
+    IFS=$_ifs
 }
 
 main() {

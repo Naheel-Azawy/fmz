@@ -1,0 +1,25 @@
+# Maintainer: Naheel Azawy
+pkgname=fmz
+pkgver=0.1
+pkgrel=1
+pkgdesc="File manager in a fuzzy finder, or in a window"
+arch=(any)
+url=https://github.com/Naheel-Azawy/fmz
+license=(GPL-3.0-or-later)
+depends=(fzf)
+optdepends=('ntrm: run in a window'
+	'stpv: previews'
+	'xclip: copy file names'
+	'fd: faster find'
+	'udisks2: mount devices'
+	'archivemount: browse archives'
+	'simple-mtpfs: MTP devices'
+	'dragon-drop: drag and drop'
+	'moreutils: rename many files')
+source=()
+
+# Builds the source tree this file is in
+package() {
+	cd "$startdir/../.."
+	make PREFIX=/usr DESTDIR="$pkgdir" install
+}

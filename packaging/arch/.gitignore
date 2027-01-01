@@ -1,0 +1,4 @@
+# makepkg run here without BUILDDIR/PKGDEST
+/src/
+/pkg/
+*.pkg.tar.*
